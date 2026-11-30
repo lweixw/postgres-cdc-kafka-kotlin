@@ -281,14 +281,16 @@
       "items": [
         "publisher-worker (2 replicas) is the replication subscriber: START_REPLICATION SLOT \u2026 LOGICAL",
         "One holds the slot; isActive is backed by a lease check (pg_replication_slots.active_pid)",
-        "Commit end LSN confirmed only when Kafka acked it and everything before it"
+        "Commit end LSN confirmed only when Kafka acked it and everything before it",
+        "Only allowedTopics are published; exact topics must exist or the publisher refuses to start"
       ]
     },
     {
       "dot": "rose",
       "title": "Failure + WAL",
       "items": [
-        "Send failure or partition ends the session; Postgres replays from confirmed_flush_lsn",
+        "Outage or partition ends the session; Postgres replays from confirmed_flush_lsn",
+        "Poison events (undecodable, topic not allowed or missing, rejected by Kafka) are skipped with an ERROR log",
         "All publishers down: WAL grows; alarm on slot lag before max_slot_wal_keep_size",
         "At-least-once: consumers dedupe on outbox-id"
       ]

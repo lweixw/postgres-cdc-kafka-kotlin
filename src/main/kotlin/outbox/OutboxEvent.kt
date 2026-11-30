@@ -16,12 +16,21 @@ class OutboxEvent(
     val headers: Map<String, ByteArray> = emptyMap(),
     val id: UUID = UUID.randomUUID(),
 ) {
+    init {
+        // Validated at write time, so the business transaction fails instead of the publisher skipping the event.
+        // The name may come from an untrusted envelope: never echo it raw into logs (control characters, size).
+        require(TOPIC.matches(topic) && topic != "." && topic != "..") {
+            "invalid Kafka topic name: ${topic.take(100).replace(Regex("[^\\x20-\\x7e]"), "?")}"
+        }
+        require(OutboxPublisher.ID_HEADER !in headers) { "header ${OutboxPublisher.ID_HEADER} is reserved" }
+    }
+
     /**
      * Binary envelope stored as the logical decoding message content:
      * version:u8, id:2×i64, topic:utf, key:i32 len (-1 = null) + bytes,
      * headerCount:i32, (name:utf, value:i32 len + bytes)*, payload:i32 len + bytes.
      */
-    fun encode(): ByteArray {
+    internal fun encode(): ByteArray {
         val bytes = ByteArrayOutputStream(64 + payload.size)
         DataOutputStream(bytes).use { out ->
             out.writeByte(VERSION)
@@ -39,9 +48,14 @@ class OutboxEvent(
         return bytes.toByteArray()
     }
 
-    companion object {
+    internal companion object {
         private const val VERSION = 1
+        private val TOPIC = Regex("[a-zA-Z0-9._-]{1,249}")
 
+        /**
+         * Any database role can emit a message with the outbox prefix, so the envelope is untrusted input:
+         * every length is checked against the bytes actually present before allocating.
+         */
         fun decode(bytes: ByteArray): OutboxEvent {
             val input = DataInputStream(bytes.inputStream())
             val version = input.readUnsignedByte()
@@ -49,9 +63,12 @@ class OutboxEvent(
             val id = UUID(input.readLong(), input.readLong())
             val topic = input.readUTF()
             val key = readBytes(input)
+            val headerCount = input.readInt()
+            require(headerCount in 0..input.available()) { "invalid header count $headerCount" }
             val headers = LinkedHashMap<String, ByteArray>()
-            repeat(input.readInt()) { headers[input.readUTF()] = readBytes(input)!! }
-            val payload = readBytes(input)!!
+            repeat(headerCount) { headers[input.readUTF()] = requireNotNull(readBytes(input)) { "null header value" } }
+            val payload = requireNotNull(readBytes(input)) { "null payload" }
+            require(input.available() == 0) { "trailing bytes in outbox envelope" }
             return OutboxEvent(topic, key, payload, headers, id)
         }
 
@@ -66,7 +83,9 @@ class OutboxEvent(
 
         private fun readBytes(input: DataInputStream): ByteArray? {
             val len = input.readInt()
-            return if (len < 0) null else ByteArray(len).also { input.readFully(it) }
+            if (len == -1) return null
+            require(len in 0..input.available()) { "invalid length $len" }
+            return ByteArray(len).also { input.readFully(it) }
         }
     }
 }

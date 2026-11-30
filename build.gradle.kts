@@ -12,8 +12,8 @@ version = "0.1.0-SNAPSHOT"
 repositories { mavenCentral() }
 
 dependencies {
-    api("org.apache.kafka:kafka-clients:4.4.0")
-    api("org.postgresql:postgresql:42.7.15")
+    implementation("org.apache.kafka:kafka-clients:4.4.0")
+    implementation("org.postgresql:postgresql:42.7.15")
     implementation("org.slf4j:slf4j-api:2.0.20")
 
     testImplementation(kotlin("test"))
@@ -28,7 +28,13 @@ dependencies {
 }
 
 // Library bytecode targets Java 21 so services on 21+ can consume it.
-kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_21) } }
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_21)
+        // Compile against the Java 21 API even when building on a newer JDK.
+        freeCompilerArgs.add("-Xjdk-release=21")
+    }
+}
 java {
     sourceCompatibility = JavaVersion.VERSION_21
     targetCompatibility = JavaVersion.VERSION_21

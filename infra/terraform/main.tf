@@ -6,11 +6,17 @@
 #   2. terraform apply
 #
 # The replication slot is NOT created here: the postgresql provider's
-# postgresql_replication_slot resource cannot set failover = true. Let the publisher create it
-# with OutboxSetup(config).ensure(connection) at startup, using the outbox_publisher credentials,
-# before the service accepts traffic (events emitted before the slot exists are never streamed).
+# postgresql_replication_slot resource cannot set failover = true. Create it once, before the service
+# accepts traffic (events emitted before the slot exists are never streamed): run publisher-worker's first
+# deployment with OUTBOX_CREATE_SLOT=true, or the slot statement from infra/sql/bootstrap.sql.
+#
+# Secrets stay out of state: the master secret is read ephemerally and the publisher password is
+# write-only. Requires Terraform >= 1.11. Pass outbox_publisher_password on every plan/apply.
+# Download the RDS CA bundle next to this file for TLS verification:
+#   curl -o global-bundle.pem https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
 
 terraform {
+  required_version = ">= 1.11" # ephemeral values (1.10) and write-only password_wo (1.11)
   required_providers {
     aws        = { source = "hashicorp/aws", version = "~> 6.74" }
     postgresql = { source = "cyrilgdn/postgresql", version = "~> 1.27" }
@@ -26,6 +32,12 @@ variable "vpc_security_group_ids" { type = list(string) }
 variable "outbox_publisher_password" {
   type      = string
   sensitive = true
+  ephemeral = true
+}
+variable "outbox_publisher_password_version" {
+  description = "Bump to rotate the publisher password (write-only attributes are not diffed)"
+  type        = string
+  default     = "1"
 }
 
 locals {
@@ -115,25 +127,29 @@ resource "aws_db_instance" "main" {
 
 # ---------- in-database objects (stage 2) ----------
 
-data "aws_secretsmanager_secret_version" "master" {
+ephemeral "aws_secretsmanager_secret_version" "master" {
   secret_id = aws_db_instance.main.master_user_secret[0].secret_arn
 }
 
 provider "postgresql" {
-  host      = aws_db_instance.main.address
-  port      = aws_db_instance.main.port
-  database  = var.name
-  username  = jsondecode(data.aws_secretsmanager_secret_version.master.secret_string)["username"]
-  password  = jsondecode(data.aws_secretsmanager_secret_version.master.secret_string)["password"]
-  sslmode   = "require"
-  superuser = false # the RDS master user is not a real superuser
+  host        = aws_db_instance.main.address
+  port        = aws_db_instance.main.port
+  database    = var.name
+  username    = jsondecode(ephemeral.aws_secretsmanager_secret_version.master.secret_string)["username"]
+  password    = jsondecode(ephemeral.aws_secretsmanager_secret_version.master.secret_string)["password"]
+  sslmode     = "verify-full"
+  sslrootcert = "${path.module}/global-bundle.pem"
+  superuser   = false # the RDS master user is not a real superuser
 }
 
 # Role used by OutboxPublisher (replication connection + slot creation).
+# Highly sensitive: rds_replication lets it decode every row change in the database and drop or
+# advance the outbox slot. Keep it in Secrets Manager and only in publisher-worker.
 resource "postgresql_role" "outbox_publisher" {
-  name     = "outbox_publisher"
-  login    = true
-  password = var.outbox_publisher_password
+  name                = "outbox_publisher"
+  login               = true
+  password_wo         = var.outbox_publisher_password
+  password_wo_version = var.outbox_publisher_password_version
 }
 
 # On RDS, REPLICATION is granted via membership in rds_replication.
@@ -148,4 +164,7 @@ resource "postgresql_publication" "outbox" {
   database = var.name
 }
 
-# The application role needs nothing extra for pg_logical_emit_message.
+# The application role needs nothing extra for pg_logical_emit_message. Security note: neither does any
+# other role that can connect to this database, and the publisher forwards whatever it emits with the
+# outbox prefix. Restrict CONNECT on the database and limit the publisher's Kafka principal (ACLs) to
+# the outbox topics. See docs/operations.md#security.

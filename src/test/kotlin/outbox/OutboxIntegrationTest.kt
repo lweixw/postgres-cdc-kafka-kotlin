@@ -1,5 +1,7 @@
 package outbox
 
+import org.apache.kafka.clients.admin.Admin
+import org.apache.kafka.clients.admin.NewTopic
 import org.apache.kafka.clients.consumer.ConsumerConfig
 import org.apache.kafka.clients.consumer.ConsumerRecord
 import org.apache.kafka.clients.consumer.KafkaConsumer
@@ -17,16 +19,24 @@ import java.sql.DriverManager
 import java.time.Duration
 import java.util.Properties
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class OutboxIntegrationTest {
     private val postgres = PostgreSQLContainer("postgres:17")
-        .withCommand("postgres", "-c", "wal_level=logical", "-c", "wal_sender_timeout=10s")
+        // Each test creates its own slot; the default max_replication_slots (10) is too few for the suite.
+        .withCommand(
+            "postgres", "-c", "wal_level=logical", "-c", "wal_sender_timeout=10s",
+            "-c", "max_replication_slots=30", "-c", "max_wal_senders=30",
+        )
     private val kafka = KafkaContainer("apache/kafka:4.4.0")
     private val counter = AtomicInteger()
 
@@ -45,25 +55,34 @@ class OutboxIntegrationTest {
     /** Each test gets its own slot/publication/prefix/topic so tests are independent. */
     private fun newOutbox(): Pair<OutboxConfig, String> {
         val n = counter.incrementAndGet()
-        // Test container has no standbys; failover flag is still exercised by verify().
         val config = OutboxConfig(prefix = "outbox$n", publication = "pub$n", slot = "slot$n")
-        connect().use { OutboxSetup(config).ensure(it) }
+        connect().use { OutboxSetup(config).ensure(it, createSlot = true) }
         return config to "topic$n"
     }
 
     private fun connect(user: String = postgres.username, password: String = postgres.password): Connection =
         DriverManager.getConnection(postgres.jdbcUrl, user, password)
 
-    private fun publisher(config: OutboxConfig) = OutboxPublisher(
-        jdbcUrl = postgres.jdbcUrl,
-        pgProperties = Properties().apply { put("user", postgres.username); put("password", postgres.password) },
-        kafkaProperties = Properties().apply { put("bootstrap.servers", kafka.bootstrapServers) },
+    /** Started publisher with test-friendly timings; [pgExtra]/[kafkaExtra] add or override driver properties. */
+    private fun publisher(
+        config: OutboxConfig,
+        jdbcUrl: String = postgres.jdbcUrl,
+        pgExtra: Properties.() -> Unit = {},
+        kafkaExtra: Properties.() -> Unit = {},
+    ) = OutboxPublisher(
+        jdbcUrl = jdbcUrl,
+        pgProperties = Properties().apply { put("user", postgres.username); put("password", postgres.password); pgExtra() },
+        kafkaProperties = Properties().apply { put("bootstrap.servers", kafka.bootstrapServers); kafkaExtra() },
         config = config,
         retryDelay = Duration.ofMillis(500),
         statusInterval = Duration.ofSeconds(1),
     ).also { it.start() }
 
-    private fun inTx(block: (Connection) -> Unit) = connect().use { c ->
+    private fun inTx(
+        user: String = postgres.username,
+        password: String = postgres.password,
+        block: (Connection) -> Unit,
+    ) = connect(user, password).use { c ->
         c.autoCommit = false
         block(c)
         c.commit()
@@ -201,11 +220,7 @@ class OutboxIntegrationTest {
         }
         val event = OutboxEvent(topic, null, "from-app-role".toByteArray())
         publisher(config).use {
-            connect("app", "app").use { c ->
-                c.autoCommit = false
-                OutboxWriter(config).write(c, event)
-                c.commit()
-            }
+            inTx("app", "app") { OutboxWriter(config).write(it, event) }
             assertEquals(listOf(event.id.toString()), consume(topic, 1).map { it.id() })
         }
     }
@@ -218,21 +233,11 @@ class OutboxIntegrationTest {
         val a = OutboxEvent(topic, "k".toByteArray(), "a".toByteArray())
         val b = OutboxEvent(topic, "k".toByteArray(), "b".toByteArray())
         // Short timeouts so a hung broker fails sends within seconds instead of the 120s default.
-        val kafkaProps = Properties().apply {
-            put("bootstrap.servers", kafka.bootstrapServers)
+        publisher(config, kafkaExtra = {
             put("request.timeout.ms", "1000")
             put("delivery.timeout.ms", "2000")
             put("max.block.ms", "2000")
-        }
-        OutboxPublisher(
-            jdbcUrl = postgres.jdbcUrl,
-            pgProperties = Properties().apply { put("user", postgres.username); put("password", postgres.password) },
-            kafkaProperties = kafkaProps,
-            config = config,
-            retryDelay = Duration.ofMillis(500),
-            statusInterval = Duration.ofSeconds(1),
-        ).use { publisher ->
-            publisher.start()
+        }).use {
             inTx { writer.write(it, warmup) }
             assertEquals(listOf(warmup.id.toString()), consume(topic, 1).map { it.id() })
 
@@ -255,9 +260,7 @@ class OutboxIntegrationTest {
             val ids = consume(topic, 3).map { it.id() }.distinct()
             assertEquals(listOf(warmup.id, a.id, b.id).map { it.toString() }, ids)
 
-            val deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos()
-            while (confirmedFlush(config.slot) <= lsnBeforeA && System.nanoTime() < deadline) Thread.sleep(500)
-            assertTrue(confirmedFlush(config.slot) > lsnBeforeA, "slot did not advance after replay")
+            awaitTrue(Duration.ofSeconds(30)) { confirmedFlush(config.slot) > lsnBeforeA }
         }
     }
 
@@ -271,23 +274,15 @@ class OutboxIntegrationTest {
         BlackholeProxy(postgres.host, postgres.getMappedPort(5432)).use { proxy ->
             // Publisher A reaches Postgres only through the proxy; B connects directly.
             val viaProxy = postgres.jdbcUrl.replace(":${postgres.getMappedPort(5432)}/", ":${proxy.port}/")
-            val active = OutboxPublisher(
-                jdbcUrl = viaProxy,
-                pgProperties = Properties().apply {
-                    put("user", postgres.username); put("password", postgres.password)
-                    put("connectTimeout", "2") // A's reconnect attempts during the partition fail fast
-                    put("loginTimeout", "2")
-                },
-                kafkaProperties = Properties().apply { put("bootstrap.servers", kafka.bootstrapServers) },
-                config = config,
-                retryDelay = Duration.ofMillis(500),
-                statusInterval = Duration.ofSeconds(1),
-            ).also { it.start() }
+            val active = publisher(config, jdbcUrl = viaProxy, pgExtra = {
+                put("connectTimeout", "2") // A's reconnect attempts during the partition fail fast
+                put("loginTimeout", "2")
+            })
             awaitTrue(Duration.ofSeconds(15)) { active.isActive }
 
             publisher(config).use { standby ->
                 Thread.sleep(2000)
-                assertTrue(!standby.isActive, "standby must not be active while A holds the slot")
+                assertFalse(standby.isActive, "standby must not be active while A holds the slot")
                 inTx { writer.write(it, before) }
                 assertEquals(listOf(before.id.toString()), consume(topic, 1).map { it.id() })
 
@@ -307,6 +302,68 @@ class OutboxIntegrationTest {
                 assertEquals(listOf(before.id.toString(), after.id.toString()), ids)
             }
             active.close()
+        }
+    }
+
+    @Test
+    fun `concurrent ensure from several instances succeeds`() {
+        val n = counter.incrementAndGet()
+        val config = OutboxConfig(prefix = "outbox$n", publication = "pub$n", slot = "slot$n")
+        val pool = Executors.newFixedThreadPool(4)
+        try {
+            val start = CountDownLatch(1)
+            val results = (1..4).map {
+                pool.submit<Unit> { connect().use { c -> start.await(); OutboxSetup(config).ensure(c, createSlot = true) } }
+            }
+            start.countDown()
+            results.forEach { it.get() } // throws if any instance lost the creation race with an error
+            connect().use { OutboxSetup(config).verify(it) }
+        } finally {
+            pool.shutdown()
+        }
+    }
+
+    @Test
+    fun `oversized event is rejected by the writer at write time`() {
+        val (config, topic) = newOutbox()
+        val small = config.copy(maxEventBytes = 1000)
+        assertFailsWith<IllegalArgumentException> {
+            inTx { OutboxWriter(small).write(it, OutboxEvent(topic, null, ByteArray(2000))) }
+        }
+    }
+
+    @Test
+    fun `poison events are skipped and later events still flow`() {
+        val (open, topic) = newOutbox()
+        val config = open.copy(allowedTopics = setOf(topic), maxEventBytes = 500_000)
+        Admin.create(mapOf<String, Any>("bootstrap.servers" to kafka.bootstrapServers)).use {
+            it.createTopics(listOf(NewTopic(topic, 1, 1.toShort()))).all().get()
+        }
+        val forgedTopic = "forged-$topic"
+        val good = OutboxEvent(topic, null, "good".toByteArray())
+        // Kafka rejects records above max.request.size; the writer's own limit is higher.
+        publisher(config, kafkaExtra = { put("max.request.size", "100000") }).use {
+            // Raw messages any role that can connect could emit: undecodable, non-transactional, oversized.
+            for (sql in listOf(
+                "SELECT pg_logical_emit_message(true, ?, '\\x00'::bytea)",
+                "SELECT pg_logical_emit_message(false, ?, '\\x00'::bytea)",
+                "SELECT pg_logical_emit_message(true, ?, decode(repeat('00', 600000), 'hex'))",
+            )) {
+                inTx { c ->
+                    c.prepareStatement(sql).use { ps ->
+                        ps.setString(1, config.prefix)
+                        ps.executeQuery().close()
+                    }
+                }
+            }
+            // Forged event for a topic outside allowedTopics (written with a config that does not check).
+            inTx { OutboxWriter(open).write(it, OutboxEvent(forgedTopic, null, "forged".toByteArray())) }
+            // Too large for the producer.
+            inTx { OutboxWriter(config).write(it, OutboxEvent(topic, null, ByteArray(200_000))) }
+            inTx { OutboxWriter(config).write(it, good) }
+
+            assertEquals(listOf(good.id.toString()), consume(topic, 1).map { it.id() })
+            assertTrue(consume(forgedTopic, 0, Duration.ofSeconds(1)).isEmpty())
         }
     }
 

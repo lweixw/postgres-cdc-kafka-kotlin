@@ -10,6 +10,8 @@ repositories { mavenCentral() }
 dependencies {
     // In a real service: implementation("outbox:postgres-cdc-kafka-kotlin:0.1.0")
     implementation(project(":"))
+    implementation("org.apache.kafka:kafka-clients:4.4.0")
+    implementation("org.postgresql:postgresql:42.7.15")
     runtimeOnly("org.slf4j:slf4j-simple:2.0.20")
 
     testImplementation(kotlin("test"))
@@ -17,7 +19,13 @@ dependencies {
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
-kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_21) } }
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_21)
+        // Compile against the Java 21 API even when building on a newer JDK.
+        freeCompilerArgs.add("-Xjdk-release=21")
+    }
+}
 java {
     sourceCompatibility = JavaVersion.VERSION_21
     targetCompatibility = JavaVersion.VERSION_21

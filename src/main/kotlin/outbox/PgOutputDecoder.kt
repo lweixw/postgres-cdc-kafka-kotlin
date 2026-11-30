@@ -15,10 +15,18 @@ internal object PgOutputDecoder {
     data object Begin : Msg
     /** [endLsn] is the end LSN of the transaction; it is what gets confirmed to the slot. */
     data class Commit(val endLsn: Long) : Msg
-    class Message(val transactional: Boolean, val prefix: String, val content: ByteArray) : Msg
+    class Message(val content: ByteArray) : Msg
+    /** An outbox message that must be skipped; its content is never copied. */
+    class Rejected(val reason: String) : Msg
     data object Other : Msg
 
-    fun decode(buf: ByteBuffer): Msg = when (buf.get().toInt().toChar()) {
+    /**
+     * Logical decoding messages are sent to every slot regardless of publication, so messages of other
+     * outboxes on the same database arrive here too; those (prefix != [prefix]) decode to [Other]
+     * without copying their content. Any role can emit with the outbox prefix, so non-transactional
+     * messages and messages above [maxContentBytes] are rejected before their content is copied.
+     */
+    fun decode(buf: ByteBuffer, prefix: String, maxContentBytes: Int): Msg = when (buf.get().toInt().toChar()) {
         'B' -> Begin
         'C' -> {
             buf.get() // flags, unused
@@ -29,9 +37,18 @@ internal object PgOutputDecoder {
             // Protocol v1: no xid field (only present for streamed transactions in v2+).
             val transactional = buf.get().toInt() == 1
             buf.getLong() // message LSN
-            val prefix = readCString(buf)
-            val content = ByteArray(buf.getInt()).also { buf.get(it) }
-            Message(transactional, prefix, content)
+            when {
+                readCString(buf) != prefix -> Other
+                !transactional -> Rejected("non-transactional message")
+                else -> {
+                    val length = buf.getInt()
+                    if (length > maxContentBytes) {
+                        Rejected("message of $length bytes exceeds maxEventBytes")
+                    } else {
+                        Message(ByteArray(length).also { buf.get(it) })
+                    }
+                }
+            }
         }
         else -> Other
     }

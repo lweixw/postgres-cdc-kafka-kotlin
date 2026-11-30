@@ -765,7 +765,7 @@
           <h3>Replay</h3>
         </div>
         <ul>
-          <li>&bull; Kafka failure ends the session without confirming; Postgres replays from confirmed_flush_lsn</li>
+          <li>&bull; Kafka outage ends the session without confirming; Postgres replays from confirmed_flush_lsn. Poison events are skipped with an ERROR log instead</li>
           <li>&bull; Partition: worker #1&#39;s lease check times out (isActive=false); Postgres drops it after wal_sender_timeout; worker #2 takes over (9.9s with 10s timeout)</li>
           <li>&bull; Consumers skip duplicates by outbox-id</li>
         </ul>

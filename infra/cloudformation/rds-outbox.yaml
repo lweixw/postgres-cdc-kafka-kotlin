@@ -71,6 +71,7 @@ Resources:
       ManageMasterUserPassword: true # password in Secrets Manager
       DBParameterGroupName: !Ref OutboxParameterGroup
       MultiAZ: true
+      PubliclyAccessible: false
       DBSubnetGroupName: !Ref DBSubnetGroupName
       VPCSecurityGroups: !Ref VpcSecurityGroupIds
       StorageEncrypted: true

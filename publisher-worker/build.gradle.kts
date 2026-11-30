@@ -13,7 +13,13 @@ dependencies {
     runtimeOnly("org.slf4j:slf4j-simple:2.0.20")
 }
 
-kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_21) } }
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_21)
+        // Compile against the Java 21 API even when building on a newer JDK.
+        freeCompilerArgs.add("-Xjdk-release=21")
+    }
+}
 java {
     sourceCompatibility = JavaVersion.VERSION_21
     targetCompatibility = JavaVersion.VERSION_21

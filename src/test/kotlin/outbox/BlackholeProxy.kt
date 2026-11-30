@@ -8,10 +8,11 @@ import java.net.Socket
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * TCP proxy that can silently stop forwarding: sockets stay open but every byte is dropped in both
- * directions. To both ends this looks like a dead host or a network partition (no FIN/RST).
+ * TCP proxy standing in for a database endpoint. [blackhole] silently stops forwarding: sockets stay open
+ * but every byte is dropped in both directions, which to both ends looks like a dead host or a network
+ * partition (no FIN/RST). [redirect] moves the endpoint to another server, like an RDS endpoint after failover.
  */
-class BlackholeProxy(private val targetHost: String, private val targetPort: Int) : AutoCloseable {
+class BlackholeProxy(@Volatile private var targetHost: String, @Volatile private var targetPort: Int) : AutoCloseable {
     private val server = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
     private val sockets = CopyOnWriteArrayList<Socket>()
     @Volatile private var blackholed = false
@@ -33,6 +34,14 @@ class BlackholeProxy(private val targetHost: String, private val targetPort: Int
 
     fun blackhole() {
         blackholed = true
+    }
+
+    /** New connections go to [host]:[port]; existing ones are dropped, as when the old server dies. */
+    fun redirect(host: String, port: Int) {
+        targetHost = host
+        targetPort = port
+        sockets.forEach { runCatching { it.close() } }
+        sockets.clear()
     }
 
     private fun pump(input: InputStream, output: OutputStream) {

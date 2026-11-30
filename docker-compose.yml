@@ -7,15 +7,23 @@ services:
       POSTGRES_DB: orders
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
-    ports: ["5432:5432"]
+    ports: ["127.0.0.1:5432:5432"] # local only: postgres/postgres superuser
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "postgres", "-d", "orders"]
       interval: 2s
       retries: 30
   kafka:
     image: apache/kafka:4.4.0
-    ports: ["9092:9092"]
+    ports: ["127.0.0.1:9092:9092"] # local only: no auth
     healthcheck:
       test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:9092"]
       interval: 5s
       retries: 30
+  # Topics are provisioned by infra, not the app: the publisher refuses to start if an allowed topic is missing.
+  kafka-init:
+    image: apache/kafka:4.4.0
+    network_mode: "service:kafka" # the broker advertises localhost:9092
+    depends_on:
+      kafka:
+        condition: service_healthy
+    command: ["/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "localhost:9092", "--create", "--if-not-exists", "--topic", "orders.events"]

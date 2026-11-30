@@ -20,14 +20,21 @@ Requires PostgreSQL 17+ (failover slots) and Java 21+.
 
 ## Usage
 
-Runnable example: `examples/` (`docker compose up -d`, then `./gradlew :examples:run` and `./gradlew :examples:runConsumer`).
+Runnable example: `examples/` (`docker compose up -d`, then `OUTBOX_CREATE_SLOT=true ./gradlew :examples:run`
+the first time, and `./gradlew :examples:runConsumer`).
 
 ```kotlin
-val config = OutboxConfig(prefix = "orders", publication = "orders_outbox", slot = "orders_outbox")
+val config = OutboxConfig(
+    prefix = "orders",
+    publication = "orders_outbox",
+    slot = "orders_outbox",
+    allowedTopics = setOf("orders"), // must exist in Kafka; the publisher refuses to start otherwise
+)
 
-// Once, before the first event is written (startup, migration or DBA).
-// Events emitted before the slot exists are never streamed.
-dataSource.connection.use { OutboxSetup(config).ensure(it) }
+// Once, on the first deployment, before the first event is written (or use infra/sql/bootstrap.sql).
+// Events emitted before the slot exists are never streamed. Later starts must not pass createSlot:
+// a missing slot then means events were lost, and ensure() fails instead of hiding it.
+dataSource.connection.use { OutboxSetup(config).ensure(it, createSlot = true) }
 
 // Write side: inside your business transaction
 val writer = OutboxWriter(config)
@@ -42,9 +49,10 @@ transaction {
     writer.write(connection.connection as java.sql.Connection, event)
 }
 
-// Publish side: start in every instance, close on shutdown
+// Publish side, embedded mode (recommended instead: run publisher-worker, see docs/operations.md):
+// start in every instance, close on shutdown
 val publisher = OutboxPublisher(
-    jdbcUrl = "jdbc:postgresql://host:5432/db?sslmode=require",
+    jdbcUrl = "jdbc:postgresql://host:5432/db?sslmode=verify-full&sslrootcert=/path/global-bundle.pem",
     pgProperties = Properties().apply { put("user", "outbox_publisher"); put("password", "...") },
     kafkaProperties = Properties().apply { put("bootstrap.servers", "...") },
     config = config,
@@ -62,6 +70,25 @@ Kafka record: topic = `event.topic`, key = `event.key`, value = `event.payload`,
   failover replays from the last confirmed position, and Postgres itself persists slot positions
   only at checkpoint. **Consumers must de-duplicate on `outbox-id`.** Exactly-once across Postgres
   and Kafka is not possible here.
+- **Poison events are skipped, not retried**, so one bad event cannot stall the outbox. Each is logged at
+  ERROR (with its event id when it can be decoded):
+  - an undecodable, non-transactional or oversized (`maxEventBytes`) message with the outbox prefix;
+  - a topic outside `allowedTopics`;
+  - a record Kafka rejects on its own: too large, invalid topic, topic not authorized;
+  - a topic that does not exist (or the publisher may not access). A send timeout is ambiguous, and Kafka
+    treats an unknown topic as retriable (broker metadata can be briefly stale), so the publisher asks the
+    cluster (`describeTopics`) and keeps replaying, with a WARN, until brokers have reported the topic
+    unknown continuously for `missingTopicConfirmation` (default 5 minutes, Kafka's
+    `metadata.max.age.ms`). Only then are its events skipped. A really missing topic therefore stalls the
+    outbox for that window. After that, further events for the topic are skipped without a send, and the
+    cluster is asked again every 5s, so events flow again within seconds of the topic being created.
+
+  An outage (broker unreachable, timeouts on existing topics) and other broker errors halt and replay
+  instead. A user-set `max.request.size` lower than your events makes the publisher skip them, so keep
+  `maxEventBytes` below it.
+- **The publisher refuses to start** when a topic listed by exact name in `allowedTopics` does not
+  exist. If Kafka is unreachable it starts anyway (a service can boot during a Kafka outage) and checks
+  the topics before streaming.
 - **Order:** events are sent in commit order, and per key that order holds in Kafka. After a replay,
   a consumer can see a duplicate of an older event after a newer one. De-duplication handles that.
 - **Idle slots advance:** when nothing is in flight, the publisher confirms the server's keepalive
@@ -74,7 +101,13 @@ Kafka record: topic = `event.topic`, key = `event.key`, value = `event.payload`,
 | `prefix` | `outbox` | `pg_logical_emit_message` prefix; other prefixes are ignored |
 | `publication` | `outbox_pub` | required by `pgoutput`; stays empty (messages don't depend on tables) |
 | `slot` | `outbox_slot` | one slot per outbox = one active publisher |
-| `slotFailover` | `true` | create slot with `failover => true` so it syncs to standbys |
+| `maxEventBytes` | `1000000` | largest encoded event `OutboxWriter` accepts; keep below Kafka's `max.request.size` / `max.message.bytes` |
+| `allowedTopics` | empty (all) | topics or `prefix*` this outbox may publish to; the writer rejects others, the publisher skips them. **Set it**: any DB role can emit outbox messages |
+
+The slot is always created with `failover => true` (PG17+) so it syncs to standbys.
+
+`OutboxEvent` also rejects topic names Kafka would refuse and the reserved `outbox-id` header at write
+time, so the business transaction fails instead of the publisher skipping the event later.
 
 If a DBA or Terraform owns the objects, skip `ensure()` and run:
 
@@ -84,10 +117,18 @@ SELECT pg_create_logical_replication_slot('orders_outbox', 'pgoutput', false, fa
 ```
 
 The publisher runs `verify()` on every connect: `wal_level`, publication exists, slot exists, uses
-pgoutput, is not invalidated, and its failover flag matches.
+pgoutput, is not invalidated, and was created with failover.
 
 Publisher tuning: `statusInterval` (default 10s) must stay below the server's `wal_sender_timeout`.
-`retryDelay` (default 5s) is how often a standby retries the slot.
+`retryDelay` (default 5s) is how often a standby retries the slot. Unless you set them, the publisher uses
+producer `max.block.ms=10000` (a blocked `send()` stalls the replication loop) and pgjdbc
+`loginTimeout=10` / `socketTimeout` (so a dead network fails instead of hanging). While it checks
+whether a topic is missing, the publisher does not serve Postgres for up to `max.block.ms` plus the admin
+lookup timeout (10s + 10s by default), so keep `wal_sender_timeout` well above that.
+
+Use `sslmode=verify-full` with the RDS CA bundle
+(`https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem`): `sslmode=require` encrypts but
+does not authenticate the server.
 
 ## AWS RDS for PostgreSQL
 
@@ -106,10 +147,16 @@ Roles:
 
 ```sql
 -- publisher: needs replication to stream/create the slot
-CREATE ROLE outbox_publisher LOGIN PASSWORD '...';
+CREATE ROLE outbox_publisher LOGIN;
 GRANT rds_replication TO outbox_publisher;
+\password outbox_publisher   -- psql: sends a SCRAM verifier, never the cleartext
 -- application role: no extra privilege needed for pg_logical_emit_message (covered by a test)
 ```
+
+**Security:** any role that can connect to the database can call `pg_logical_emit_message`, so any
+of them can publish through the outbox to any topic the publisher's Kafka principal can write. The
+publisher credentials (`rds_replication`) can decode every row change in the database. See
+[docs/operations.md#security](docs/operations.md#security).
 
 High availability:
 
@@ -118,7 +165,7 @@ High availability:
 - **Multi-AZ DB cluster**: RDS copies logical slots from the writer to the readers (14.8+/15.3+).
 - **Read-replica promotion (PG17)**: on the replica set `sync_replication_slots = 1`,
   `hot_standby_feedback = 1` and `rds.logical_slot_sync_dbname = <db>`. On the primary set
-  `synchronized_standby_slots`. The slot must be created with `failover = true` (the default here).
+  `synchronized_standby_slots`. The slot must be created with `failover = true` (always, here).
 
 AWS's logical-replication page lists `test_decoding` and `wal2json` as plugins. `pgoutput` is the
 built-in plugin behind native publications, which RDS supports. `ensure()`/`verify()` fail fast if it

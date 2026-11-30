@@ -35,10 +35,8 @@ class OrderOutboxE2ETest {
     @Test
     fun `placed order is published to the orders events topic`() {
         DriverManager.getConnection(dbUrl, pgProps).use { conn ->
-            OutboxSetup(outboxConfig).ensure(conn)
-            conn.createStatement().execute(
-                "CREATE TABLE IF NOT EXISTS orders (id uuid PRIMARY KEY, customer_id text NOT NULL, amount_cents bigint NOT NULL)"
-            )
+            OutboxSetup(outboxConfig).ensure(conn, createSlot = true)
+            createOrdersTable(conn)
         }
         val db = PGSimpleDataSource().apply { setURL(dbUrl); user = "postgres"; password = "postgres" }
 

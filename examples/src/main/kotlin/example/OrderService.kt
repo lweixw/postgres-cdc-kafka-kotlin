@@ -6,16 +6,18 @@ import outbox.OutboxEvent
 import outbox.OutboxPublisher
 import outbox.OutboxSetup
 import outbox.OutboxWriter
+import java.sql.Connection
+import java.sql.DriverManager
 import java.util.Properties
 import java.util.UUID
 import javax.sql.DataSource
 
-/**
+/*
  * Example service: places orders and publishes an `OrderPlaced` event per order, atomically.
  *
  * Run locally:
  *   docker compose up -d
- *   ./gradlew :examples:run
+ *   OUTBOX_CREATE_SLOT=true ./gradlew :examples:run   (first run only: creates the slot)
  * then consume:
  *   docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
  *     --bootstrap-server localhost:9092 --topic orders.events --from-beginning --formatter-property print.headers=true
@@ -24,7 +26,18 @@ import javax.sql.DataSource
 private fun env(name: String, default: String) = System.getenv(name) ?: default
 
 // One outbox per service. These names must match the publication/slot provisioned in infra/.
-val outboxConfig = OutboxConfig(prefix = "orders", publication = "orders_outbox", slot = "orders_outbox")
+val outboxConfig = OutboxConfig(
+    prefix = "orders",
+    publication = "orders_outbox",
+    slot = "orders_outbox",
+    allowedTopics = setOf("orders.events"),
+)
+
+fun createOrdersTable(connection: Connection) {
+    connection.createStatement().use {
+        it.execute("CREATE TABLE IF NOT EXISTS orders (id uuid PRIMARY KEY, customer_id text NOT NULL, amount_cents bigint NOT NULL)")
+    }
+}
 
 class OrderService(private val db: DataSource) {
     private val outbox = OutboxWriter(outboxConfig)
@@ -76,12 +89,11 @@ fun main() {
     }
 
     // Startup, before taking traffic: make sure publication + slot exist, using the publisher role.
-    java.sql.DriverManager.getConnection(dbUrl, publisherProps).use { OutboxSetup(outboxConfig).ensure(it) }
-    appDb.connection.use {
-        it.createStatement().execute(
-            "CREATE TABLE IF NOT EXISTS orders (id uuid PRIMARY KEY, customer_id text NOT NULL, amount_cents bigint NOT NULL)"
-        )
-    }
+    // Create the slot once: OUTBOX_CREATE_SLOT=true on the first run (or bootstrap.sql in production).
+    // Never on every start: after a failover that lost the slot, that would silently hide lost events.
+    val createSlot = env("OUTBOX_CREATE_SLOT", "false").toBoolean()
+    DriverManager.getConnection(dbUrl, publisherProps).use { OutboxSetup(outboxConfig).ensure(it, createSlot) }
+    appDb.connection.use(::createOrdersTable)
 
     // Embedded mode (default): every instance runs a publisher; only one streams the slot, the rest stand by.
     // Worker mode (EMBEDDED_PUBLISHER=false): the service only writes; publisher-worker publishes.
