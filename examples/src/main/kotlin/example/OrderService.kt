@@ -83,15 +83,18 @@ fun main() {
         )
     }
 
-    // Start the publisher in every instance; only one streams the slot, the rest stand by.
-    val publisher = OutboxPublisher(
-        jdbcUrl = dbUrl,
-        pgProperties = publisherProps,
-        kafkaProperties = Properties().apply { put("bootstrap.servers", env("KAFKA_BOOTSTRAP", "localhost:9092")) },
-        config = outboxConfig,
-    )
-    publisher.start()
-    Runtime.getRuntime().addShutdownHook(Thread { publisher.close() }) // flushes and confirms in-flight events
+    // Embedded mode (default): every instance runs a publisher; only one streams the slot, the rest stand by.
+    // Worker mode (EMBEDDED_PUBLISHER=false): the service only writes; publisher-worker publishes.
+    if (env("EMBEDDED_PUBLISHER", "true").toBoolean()) {
+        val publisher = OutboxPublisher(
+            jdbcUrl = dbUrl,
+            pgProperties = publisherProps,
+            kafkaProperties = Properties().apply { put("bootstrap.servers", env("KAFKA_BOOTSTRAP", "localhost:9092")) },
+            config = outboxConfig,
+        )
+        publisher.start()
+        Runtime.getRuntime().addShutdownHook(Thread { publisher.close() }) // flushes and confirms in-flight events
+    }
 
     val service = OrderService(appDb)
     repeat(3) { i ->

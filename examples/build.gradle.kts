@@ -8,7 +8,7 @@ plugins {
 repositories { mavenCentral() }
 
 dependencies {
-    // In a real service: implementation("outbox:postgres-outbox-kafka:0.1.0")
+    // In a real service: implementation("outbox:postgres-cdc-kafka-kotlin:0.1.0")
     implementation(project(":"))
     runtimeOnly("org.slf4j:slf4j-simple:2.0.20")
 

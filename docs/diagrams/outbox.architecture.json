@@ -1,0 +1,297 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "postgres-cdc-kafka-kotlin",
+    "subtitle": "Transactional outbox: business tx \u2192 WAL \u2192 replication slot \u2192 one active publisher-worker \u2192 Kafka"
+  },
+  "components": [
+    {
+      "id": "app",
+      "type": "backend",
+      "label": "Service app",
+      "sublabel": "OutboxWriter only",
+      "pos": [
+        40,
+        220
+      ],
+      "size": [
+        130,
+        64
+      ],
+      "tag": "emit_message in tx"
+    },
+    {
+      "id": "wal",
+      "type": "database",
+      "label": "WAL",
+      "sublabel": "commit = durable",
+      "pos": [
+        290,
+        220
+      ],
+      "size": [
+        120,
+        64
+      ]
+    },
+    {
+      "id": "slot",
+      "type": "database",
+      "label": "Logical slot",
+      "sublabel": "pgoutput",
+      "pos": [
+        460,
+        220
+      ],
+      "size": [
+        130,
+        64
+      ],
+      "tag": "failover=true"
+    },
+    {
+      "id": "decoder",
+      "type": "backend",
+      "label": "PgOutputDecoder",
+      "sublabel": "Begin / Msg / Commit",
+      "pos": [
+        690,
+        220
+      ],
+      "size": [
+        150,
+        64
+      ]
+    },
+    {
+      "id": "producer",
+      "type": "backend",
+      "label": "Kafka producer",
+      "sublabel": "idempotent, acks=all",
+      "pos": [
+        900,
+        220
+      ],
+      "size": [
+        150,
+        64
+      ]
+    },
+    {
+      "id": "kafka",
+      "type": "messagebus",
+      "label": "Kafka",
+      "sublabel": "event.topic / key",
+      "pos": [
+        1140,
+        220
+      ],
+      "size": [
+        130,
+        64
+      ]
+    },
+    {
+      "id": "consumer",
+      "type": "external",
+      "label": "Consumers",
+      "sublabel": "dedupe outbox-id",
+      "pos": [
+        1350,
+        220
+      ],
+      "size": [
+        130,
+        64
+      ]
+    },
+    {
+      "id": "replica",
+      "type": "database",
+      "label": "Standby / replica",
+      "sublabel": "slot synced (PG17)",
+      "pos": [
+        280,
+        400
+      ],
+      "size": [
+        140,
+        64
+      ]
+    },
+    {
+      "id": "standby",
+      "type": "backend",
+      "label": "publisher-worker #2",
+      "sublabel": "standby",
+      "pos": [
+        690,
+        400
+      ],
+      "size": [
+        150,
+        64
+      ],
+      "tag": "55006 \u2192 retry"
+    },
+    {
+      "id": "cw",
+      "type": "cloud",
+      "label": "CloudWatch alarms",
+      "sublabel": "OldestReplicationSlotLag",
+      "pos": [
+        40,
+        40
+      ],
+      "size": [
+        170,
+        60
+      ],
+      "tag": "before WAL cap"
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "RDS PostgreSQL 17",
+      "wraps": [
+        "wal",
+        "slot",
+        "replica"
+      ]
+    },
+    {
+      "kind": "security-group",
+      "label": "Subscriber = OutboxPublisher (publisher-worker #1, active)",
+      "wraps": [
+        "decoder",
+        "producer"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "from": "app",
+      "to": "wal",
+      "label": "commit",
+      "variant": "emphasis"
+    },
+    {
+      "from": "wal",
+      "to": "slot",
+      "label": "decode",
+      "variant": "emphasis"
+    },
+    {
+      "from": "slot",
+      "to": "decoder",
+      "label": "START_REPLICATION",
+      "variant": "emphasis"
+    },
+    {
+      "from": "decoder",
+      "to": "producer",
+      "variant": "emphasis"
+    },
+    {
+      "from": "producer",
+      "to": "kafka",
+      "label": "send",
+      "variant": "emphasis"
+    },
+    {
+      "from": "kafka",
+      "to": "consumer",
+      "label": "poll",
+      "variant": "emphasis"
+    },
+    {
+      "from": "producer",
+      "to": "slot",
+      "label": "confirm LSN after Kafka acks",
+      "variant": "dashed",
+      "fromSide": "top",
+      "toSide": "top",
+      "via": [
+        [
+          975,
+          140
+        ],
+        [
+          525,
+          140
+        ]
+      ]
+    },
+    {
+      "from": "wal",
+      "to": "replica",
+      "label": "slot sync",
+      "variant": "dashed",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "labelAt": [
+        350,
+        330
+      ]
+    },
+    {
+      "from": "standby",
+      "to": "slot",
+      "label": "busy \u2192 retry",
+      "variant": "security",
+      "fromSide": "left",
+      "toSide": "bottom",
+      "via": [
+        [
+          525,
+          432
+        ]
+      ]
+    },
+    {
+      "from": "wal",
+      "to": "cw",
+      "label": "slot lag metrics",
+      "variant": "dashed",
+      "fromSide": "top",
+      "toSide": "right",
+      "via": [
+        [
+          350,
+          70
+        ]
+      ]
+    }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "Write side",
+      "items": [
+        "Service calls OutboxWriter: pg_logical_emit_message(true, prefix, envelope)",
+        "Same tx as business writes: rollback drops the event",
+        "No outbox table; the publication exists but stays empty"
+      ]
+    },
+    {
+      "dot": "cyan",
+      "title": "Publish side",
+      "items": [
+        "publisher-worker (2 replicas) is the replication subscriber: START_REPLICATION SLOT \u2026 LOGICAL",
+        "One holds the slot; isActive is backed by a lease check (pg_replication_slots.active_pid)",
+        "Commit end LSN confirmed only when Kafka acked it and everything before it"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Failure + WAL",
+      "items": [
+        "Send failure or partition ends the session; Postgres replays from confirmed_flush_lsn",
+        "All publishers down: WAL grows; alarm on slot lag before max_slot_wal_keep_size",
+        "At-least-once: consumers dedupe on outbox-id"
+      ]
+    }
+  ]
+}

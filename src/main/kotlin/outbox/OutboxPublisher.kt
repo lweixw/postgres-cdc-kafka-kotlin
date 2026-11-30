@@ -51,6 +51,14 @@ class OutboxPublisher(
     @Volatile private var running = false
     private var thread: Thread? = null
 
+    /**
+     * True while this instance holds the slot and streams it. Postgres is the source of truth: every
+     * [statusInterval] the publisher checks that `pg_replication_slots.active_pid` is its own backend
+     * over a separate connection, so a partitioned instance stops reporting active once that check fails.
+     */
+    @Volatile var isActive: Boolean = false
+        private set
+
     /** Highest LSN confirmed to the slot by this publisher (0 until the first confirmation). */
     @Volatile var confirmedLsn: Long = 0
         private set
@@ -90,19 +98,55 @@ class OutboxPublisher(
     private fun runSession() {
         DriverManager.getConnection(jdbcUrl, replicationProperties()).use { connection ->
             OutboxSetup(config).verify(connection)
-            KafkaProducer(producerProperties(), ByteArraySerializer(), ByteArraySerializer()).use { producer ->
-                val stream = connection.unwrap(PGConnection::class.java).replicationAPI
-                    .replicationStream()
-                    .logical()
-                    .withSlotName(config.slot)
-                    .withSlotOption("proto_version", "1")
-                    .withSlotOption("publication_names", config.publication)
-                    .withSlotOption("messages", "true")
-                    .withStatusInterval(statusInterval.toMillis().toInt(), TimeUnit.MILLISECONDS)
-                    .start() // no start position: the server resumes from the slot's confirmed_flush_lsn
-                log.info("Outbox publisher streaming slot {}", config.slot)
-                Session(stream, producer).use { it.run() }
+            val backendPid = connection.createStatement().use { st ->
+                st.executeQuery("SELECT pg_backend_pid()").use { rs -> rs.next(); rs.getInt(1) }
             }
+            DriverManager.getConnection(jdbcUrl, leaseProperties()).use { leaseConnection ->
+                KafkaProducer(producerProperties(), ByteArraySerializer(), ByteArraySerializer()).use { producer ->
+                    val stream = connection.unwrap(PGConnection::class.java).replicationAPI
+                        .replicationStream()
+                        .logical()
+                        .withSlotName(config.slot)
+                        .withSlotOption("proto_version", "1")
+                        .withSlotOption("publication_names", config.publication)
+                        .withSlotOption("messages", "true")
+                        .withStatusInterval(statusInterval.toMillis().toInt(), TimeUnit.MILLISECONDS)
+                        .start() // no start position: the server resumes from the slot's confirmed_flush_lsn
+                    log.info("Outbox publisher streaming slot {}", config.slot)
+                    try {
+                        Session(stream, producer, Lease(leaseConnection, backendPid)).use { it.run() }
+                    } finally {
+                        isActive = false
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Confirms with Postgres that this connection still owns the slot. A half-open replication connection
+     * (host death, network partition) is invisible to the client: reads are non-blocking and status writes
+     * still succeed locally. The lease query runs on its own connection with a socket timeout, so it fails
+     * (or returns another pid) once Postgres has dropped us after wal_sender_timeout or the network is gone.
+     */
+    private inner class Lease(private val connection: java.sql.Connection, private val backendPid: Int) {
+        private var nextCheck = 0L
+
+        fun checkIfDue() {
+            val now = System.nanoTime()
+            if (now < nextCheck) return
+            val activePid = connection.prepareStatement(
+                "SELECT active_pid FROM pg_replication_slots WHERE slot_name = ?"
+            ).use { ps ->
+                ps.setString(1, config.slot)
+                ps.executeQuery().use { rs -> if (rs.next()) rs.getInt(1) else 0 }
+            }
+            if (activePid != backendPid) {
+                isActive = false
+                error("lost slot ${config.slot}: active_pid=$activePid, ours=$backendPid")
+            }
+            isActive = true
+            nextCheck = now + statusInterval.toNanos()
         }
     }
 
@@ -110,6 +154,7 @@ class OutboxPublisher(
     private inner class Session(
         private val stream: PGReplicationStream,
         private val producer: KafkaProducer<ByteArray, ByteArray>,
+        private val lease: Lease,
     ) : AutoCloseable {
         private inner class Tx {
             val pending = AtomicInteger()
@@ -122,7 +167,18 @@ class OutboxPublisher(
         private var failed = false
 
         fun run() {
+            try {
+                stream()
+            } catch (e: Throwable) {
+                isActive = false
+                failed = true
+                throw e
+            }
+        }
+
+        private fun stream() {
             while (running) {
+                lease.checkIfDue()
                 val buf = stream.readPending() // also sends status updates on the status interval
                 if (buf == null) {
                     confirm()
@@ -164,7 +220,7 @@ class OutboxPublisher(
 
         /** Confirms the end LSN of the longest prefix of committed transactions fully acknowledged by Kafka. */
         private fun confirm() {
-            failure.get()?.let { failed = true; throw it }
+            failure.get()?.let { throw it }
             var lsn = confirmedLsn
             while (committed.firstOrNull()?.pending?.get() == 0) lsn = committed.removeFirst().endLsn
             if (open == null && committed.isEmpty()) {
@@ -189,18 +245,38 @@ class OutboxPublisher(
                     confirm()
                     stream.forceUpdateStatus()
                 }.onFailure { log.warn("Could not confirm final position", it) }
+                // Only on a healthy connection: stream.close() waits for the server and hangs if the network is dead.
+                runCatching { stream.close() }
             } else {
                 producer.close(Duration.ZERO) // abandon in-flight sends; they are replayed by the next session
             }
-            runCatching { stream.close() }
+            // On failure the replication connection is closed by the caller, which never blocks.
         }
     }
 
     private fun replicationProperties() = Properties().apply {
         putAll(pgProperties)
+        defaultLoginTimeout()
         PGProperty.REPLICATION.set(this, "database")
         PGProperty.ASSUME_MIN_SERVER_VERSION.set(this, "17")
         PGProperty.PREFER_QUERY_MODE.set(this, "simple") // replication connections only support the simple protocol
+    }
+
+    private fun leaseProperties() = Properties().apply {
+        putAll(pgProperties)
+        defaultLoginTimeout()
+        // Bound the lease query so a dead network fails the check instead of hanging the publisher.
+        if (getProperty(PGProperty.SOCKET_TIMEOUT.getName()) == null) {
+            PGProperty.SOCKET_TIMEOUT.set(this, maxOf(1, statusInterval.toSeconds()).toString())
+        }
+    }
+
+    /**
+     * pgjdbc waits forever for the login handshake by default. Over a half-open network that would hang
+     * the publisher thread (and close()) instead of failing the attempt and retrying.
+     */
+    private fun Properties.defaultLoginTimeout() {
+        if (getProperty(PGProperty.LOGIN_TIMEOUT.getName()) == null) PGProperty.LOGIN_TIMEOUT.set(this, "10")
     }
 
     private fun producerProperties() = Properties().apply {

@@ -1,4 +1,4 @@
-# postgres-outbox-kafka
+# postgres-cdc-kafka-kotlin
 
 Transactional outbox for Postgres → Kafka, in Kotlin, using only `pgjdbc` and `kafka-clients`.
 
@@ -7,8 +7,14 @@ Transactional outbox for Postgres → Kafka, in Kotlin, using only `pgjdbc` and 
   The event is streamed only if the transaction commits.
 - **Publish side**: one logical replication slot (`pgoutput`) per outbox, read by one active
   publisher that forwards events to Kafka (idempotent producer, `acks=all`), similar to
-  DynamoDB Streams. Every service instance runs a publisher. Postgres lets only one connection
-  stream a slot, so the others stand by and take over when the active one goes away.
+  DynamoDB Streams. Run it as the dedicated `publisher-worker` (2 replicas, recommended) or embedded
+  in every service instance. Postgres lets only one connection stream a slot, so the others stand by
+  and take over when the active one goes away. `OutboxPublisher.isActive` shows which one holds it.
+
+Diagrams: `docs/diagrams/outbox-architecture.html` (components) and `docs/diagrams/outbox-sequence.html`
+(subscribe → write → publish/confirm → idle → failure/replay → partition). Sources are the `*.json` files next to them.
+
+Operations (multi-instance behaviour, takeover times, WAL growth, alarms, runbooks): [`docs/operations.md`](docs/operations.md).
 
 Requires PostgreSQL 17+ (failover slots) and Java 21+.
 
@@ -120,16 +126,8 @@ isn't available.
 
 ## Operations
 
-Monitor slot lag and alert on it. An inactive or stuck slot retains WAL until disk fills or
-`max_slot_wal_keep_size` invalidates it:
-
-```sql
-SELECT slot_name, active, wal_status, invalidation_reason,
-       pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)) AS lag
-FROM pg_replication_slots WHERE slot_name = 'orders_outbox';
-```
-
-If the outbox is retired, drop the slot: `SELECT pg_drop_replication_slot('orders_outbox');`.
+See [`docs/operations.md`](docs/operations.md): deployment modes and `publisher-worker`, takeover
+times, WAL growth when publishers are down, CloudWatch alarms (`infra/terraform/alarms.tf`), runbooks.
 
 ## Build & test
 

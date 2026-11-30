@@ -1,0 +1,307 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "postgres-cdc-kafka-kotlin \u2014 sequence",
+    "subtitle": "Who subscribes, when the slot is confirmed, Kafka failure replay, and partition takeover",
+    "viewBox": [
+      760,
+      1210
+    ]
+  },
+  "participants": [
+    {
+      "id": "app",
+      "type": "backend",
+      "label": "Service app",
+      "sublabel": "OutboxWriter"
+    },
+    {
+      "id": "pg",
+      "type": "database",
+      "label": "Postgres",
+      "sublabel": "WAL + slot"
+    },
+    {
+      "id": "pubb",
+      "type": "backend",
+      "label": "Worker #2",
+      "sublabel": "standby"
+    },
+    {
+      "id": "puba",
+      "type": "backend",
+      "label": "Worker #1",
+      "sublabel": "active"
+    },
+    {
+      "id": "kafka",
+      "type": "messagebus",
+      "label": "Kafka",
+      "sublabel": "topic"
+    },
+    {
+      "id": "cons",
+      "type": "external",
+      "label": "Consumer",
+      "sublabel": "dedupe"
+    }
+  ],
+  "segments": [
+    {
+      "from": 160,
+      "to": 275,
+      "label": "01 Subscribe"
+    },
+    {
+      "from": 290,
+      "to": 400,
+      "label": "02 Write"
+    },
+    {
+      "from": 415,
+      "to": 605,
+      "label": "03 Publish"
+    },
+    {
+      "from": 620,
+      "to": 700,
+      "label": "04 Idle"
+    },
+    {
+      "from": 715,
+      "to": 935,
+      "label": "05 Failure"
+    },
+    {
+      "from": 950,
+      "to": 1135,
+      "label": "06 Partition"
+    }
+  ],
+  "messages": [
+    {
+      "from": "puba",
+      "to": "pg",
+      "y": 200,
+      "label": "START_REPLICATION",
+      "variant": "emphasis"
+    },
+    {
+      "from": "pubb",
+      "to": "pg",
+      "y": 232,
+      "label": "START_REPLICATION",
+      "variant": "security"
+    },
+    {
+      "from": "pg",
+      "to": "pubb",
+      "y": 262,
+      "label": "55006 busy \u2192 retry",
+      "variant": "return"
+    },
+    {
+      "from": "app",
+      "to": "pg",
+      "y": 330,
+      "label": "business SQL",
+      "variant": "emphasis"
+    },
+    {
+      "from": "app",
+      "to": "pg",
+      "y": 360,
+      "label": "emit_message",
+      "variant": "emphasis"
+    },
+    {
+      "from": "app",
+      "to": "pg",
+      "y": 390,
+      "label": "COMMIT",
+      "variant": "emphasis"
+    },
+    {
+      "from": "pg",
+      "to": "puba",
+      "y": 450,
+      "label": "B / M / C(endLSN)",
+      "variant": "emphasis"
+    },
+    {
+      "from": "puba",
+      "to": "kafka",
+      "y": 485,
+      "label": "send + outbox-id",
+      "variant": "emphasis"
+    },
+    {
+      "from": "kafka",
+      "to": "puba",
+      "y": 520,
+      "label": "ack",
+      "variant": "return"
+    },
+    {
+      "from": "puba",
+      "to": "pg",
+      "y": 555,
+      "label": "flushed = endLSN",
+      "variant": "dashed"
+    },
+    {
+      "from": "kafka",
+      "to": "cons",
+      "y": 590,
+      "label": "poll",
+      "variant": "default"
+    },
+    {
+      "from": "pg",
+      "to": "puba",
+      "y": 655,
+      "label": "keepalive",
+      "variant": "dashed"
+    },
+    {
+      "from": "puba",
+      "to": "pg",
+      "y": 687,
+      "label": "confirm walEnd",
+      "variant": "dashed"
+    },
+    {
+      "from": "puba",
+      "to": "kafka",
+      "y": 750,
+      "label": "send",
+      "variant": "emphasis"
+    },
+    {
+      "from": "kafka",
+      "to": "puba",
+      "y": 782,
+      "label": "timeout",
+      "variant": "security"
+    },
+    {
+      "from": "puba",
+      "to": "pg",
+      "y": 815,
+      "label": "reconnect",
+      "variant": "emphasis"
+    },
+    {
+      "from": "pg",
+      "to": "puba",
+      "y": 850,
+      "label": "replay",
+      "variant": "return"
+    },
+    {
+      "from": "puba",
+      "to": "kafka",
+      "y": 885,
+      "label": "resend",
+      "variant": "emphasis"
+    },
+    {
+      "from": "kafka",
+      "to": "cons",
+      "y": 920,
+      "label": "dup \u2192 skip",
+      "variant": "default"
+    },
+    {
+      "from": "puba",
+      "to": "pg",
+      "y": 985,
+      "label": "lease check \u2717",
+      "variant": "security"
+    },
+    {
+      "from": "pg",
+      "to": "puba",
+      "y": 1017,
+      "label": "drop (wal_sender_timeout)",
+      "variant": "return"
+    },
+    {
+      "from": "pubb",
+      "to": "pg",
+      "y": 1050,
+      "label": "START_REPLICATION",
+      "variant": "emphasis"
+    },
+    {
+      "from": "pg",
+      "to": "pubb",
+      "y": 1082,
+      "label": "replay unconfirmed",
+      "variant": "return"
+    },
+    {
+      "from": "pubb",
+      "to": "pg",
+      "y": 1115,
+      "label": "lease ok \u2192 active",
+      "variant": "dashed"
+    }
+  ],
+  "activations": [
+    {
+      "participant": "puba",
+      "from": 195,
+      "to": 992,
+      "type": "backend"
+    },
+    {
+      "participant": "app",
+      "from": 325,
+      "to": 396,
+      "type": "backend"
+    },
+    {
+      "participant": "pg",
+      "from": 325,
+      "to": 396,
+      "type": "database"
+    },
+    {
+      "participant": "pubb",
+      "from": 1045,
+      "to": 1122,
+      "type": "backend"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Who subscribes",
+      "items": [
+        "publisher-worker opens a pgjdbc replication connection and runs START_REPLICATION SLOT \u2026 LOGICAL",
+        "Only one connection may stream a slot; the other gets 55006 and retries every 5s",
+        "isActive is confirmed every statusInterval via pg_replication_slots.active_pid"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Confirm rule",
+      "items": [
+        "Commit endLSN is confirmed only after Kafka acked every event of that tx and all earlier txs",
+        "Status is sent every statusInterval (10s default)",
+        "Idle: keepalive position confirmed so WAL is released"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Replay",
+      "items": [
+        "Kafka failure ends the session without confirming; Postgres replays from confirmed_flush_lsn",
+        "Partition: worker #1's lease check times out (isActive=false); Postgres drops it after wal_sender_timeout; worker #2 takes over (9.9s with 10s timeout)",
+        "Consumers skip duplicates by outbox-id"
+      ]
+    }
+  ]
+}

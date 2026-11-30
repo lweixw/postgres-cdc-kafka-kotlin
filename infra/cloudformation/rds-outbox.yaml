@@ -12,6 +12,19 @@ Parameters:
     Type: String
   VpcSecurityGroupIds:
     Type: List<AWS::EC2::SecurityGroup::Id>
+  AlarmTopicArn:
+    Type: String
+    Description: SNS topic notified on alarm and recovery
+  # RDS metrics are in Bytes. Defaults assume max_slot_wal_keep_size = 51200 MB (below).
+  SlotLagWarningBytes:
+    Type: Number
+    Default: 10737418240 # 10 GiB, ~20% of max_slot_wal_keep_size
+  SlotLagCriticalBytes:
+    Type: Number
+    Default: 32212254720 # 30 GiB, ~60% of max_slot_wal_keep_size
+  FreeStorageCriticalBytes:
+    Type: Number
+    Default: 21474836480 # 20 GiB
 
 Resources:
   OutboxParameterGroup:
@@ -62,6 +75,66 @@ Resources:
       VPCSecurityGroups: !Ref VpcSecurityGroupIds
       StorageEncrypted: true
       BackupRetentionPeriod: 7
+
+  # The slot pins WAL from its last confirmed position. With no publisher streaming it, WAL grows until
+  # max_slot_wal_keep_size, then the slot is invalidated and those events are lost. See docs/operations.md.
+  # OldestReplicationSlotLag covers every slot on the instance, including physical replica slots.
+  SlotLagWarningAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Name}-outbox-slot-lag-warning"
+      AlarmDescription: Outbox slot is not being consumed (publisher down or slow). WAL is accumulating.
+      Namespace: AWS/RDS
+      MetricName: OldestReplicationSlotLag
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Ref Database
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 2
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: !Ref SlotLagWarningBytes
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopicArn]
+      OKActions: [!Ref AlarmTopicArn]
+
+  SlotLagCriticalAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Name}-outbox-slot-lag-critical"
+      AlarmDescription: Outbox slot lag is approaching max_slot_wal_keep_size; past it the slot is invalidated and events are lost. Restore a publisher now.
+      Namespace: AWS/RDS
+      MetricName: OldestReplicationSlotLag
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Ref Database
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: !Ref SlotLagCriticalBytes
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopicArn]
+      OKActions: [!Ref AlarmTopicArn]
+
+  FreeStorageCriticalAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Name}-free-storage-critical"
+      AlarmDescription: RDS free storage is low (WAL retained by slots counts against it).
+      Namespace: AWS/RDS
+      MetricName: FreeStorageSpace
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Ref Database
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 1
+      ComparisonOperator: LessThanThreshold
+      Threshold: !Ref FreeStorageCriticalBytes
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmTopicArn]
+      OKActions: [!Ref AlarmTopicArn]
 
 Outputs:
   Endpoint:

@@ -261,6 +261,63 @@ class OutboxIntegrationTest {
         }
     }
 
+    @Test
+    fun `standby takes over after the active publisher's host is partitioned away`() {
+        val (config, topic) = newOutbox()
+        val writer = OutboxWriter(config)
+        val before = OutboxEvent(topic, null, "before".toByteArray())
+        val after = OutboxEvent(topic, null, "after".toByteArray())
+
+        BlackholeProxy(postgres.host, postgres.getMappedPort(5432)).use { proxy ->
+            // Publisher A reaches Postgres only through the proxy; B connects directly.
+            val viaProxy = postgres.jdbcUrl.replace(":${postgres.getMappedPort(5432)}/", ":${proxy.port}/")
+            val active = OutboxPublisher(
+                jdbcUrl = viaProxy,
+                pgProperties = Properties().apply {
+                    put("user", postgres.username); put("password", postgres.password)
+                    put("connectTimeout", "2") // A's reconnect attempts during the partition fail fast
+                    put("loginTimeout", "2")
+                },
+                kafkaProperties = Properties().apply { put("bootstrap.servers", kafka.bootstrapServers) },
+                config = config,
+                retryDelay = Duration.ofMillis(500),
+                statusInterval = Duration.ofSeconds(1),
+            ).also { it.start() }
+            awaitTrue(Duration.ofSeconds(15)) { active.isActive }
+
+            publisher(config).use { standby ->
+                Thread.sleep(2000)
+                assertTrue(!standby.isActive, "standby must not be active while A holds the slot")
+                inTx { writer.write(it, before) }
+                assertEquals(listOf(before.id.toString()), consume(topic, 1).map { it.id() })
+
+                val partitionedAt = System.nanoTime()
+                proxy.blackhole() // A's host "dies": no FIN/RST, Postgres and A just stop hearing each other
+                inTx { writer.write(it, after) }
+
+                // A notices via the lease check (socket timeout) and stops claiming the slot.
+                awaitTrue(Duration.ofSeconds(10)) { !active.isActive }
+                // Postgres releases the slot after wal_sender_timeout (10s in this container), then B takes it.
+                awaitTrue(Duration.ofSeconds(40)) { standby.isActive }
+                val takeoverSeconds = (System.nanoTime() - partitionedAt) / 1_000_000_000.0
+                println("takeover after partition: %.1fs".format(takeoverSeconds))
+                assertTrue(takeoverSeconds >= 5, "slot released before wal_sender_timeout could have expired")
+
+                val ids = consume(topic, 2).map { it.id() }.distinct()
+                assertEquals(listOf(before.id.toString(), after.id.toString()), ids)
+            }
+            active.close()
+        }
+    }
+
+    private fun awaitTrue(timeout: Duration, condition: () -> Boolean) {
+        val deadline = System.nanoTime() + timeout.toNanos()
+        while (!condition()) {
+            check(System.nanoTime() < deadline) { "condition not met within $timeout" }
+            Thread.sleep(100)
+        }
+    }
+
     private fun currentWalLsn(): Long = connect().use { c ->
         c.createStatement().executeQuery("SELECT pg_current_wal_lsn() - '0/0'::pg_lsn").use { rs ->
             rs.next(); rs.getBigDecimal(1).toLong()

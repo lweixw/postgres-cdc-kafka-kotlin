@@ -1,2 +1,3 @@
-rootProject.name = "postgres-outbox-kafka"
+rootProject.name = "postgres-cdc-kafka-kotlin"
 include("examples")
+include("publisher-worker")
