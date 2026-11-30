@@ -33,6 +33,11 @@ java {
 
 application { mainClass.set("example.OrderServiceKt") }
 
+tasks.register<JavaExec>("runMultiOutboxDemo") {
+    classpath = sourceSets["main"].runtimeClasspath
+    mainClass.set("example.MultiOutboxDemoKt")
+}
+
 tasks.register<JavaExec>("runConsumer") {
     classpath = sourceSets["main"].runtimeClasspath
     mainClass.set("example.OrderEventsConsumerKt")

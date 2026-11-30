@@ -26,4 +26,6 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
-    command: ["/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "localhost:9092", "--create", "--if-not-exists", "--topic", "orders.events"]
+    entrypoint: ["sh", "-c"]
+    command:
+      - set -e; for t in orders.events payments.events; do /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic $$t; done

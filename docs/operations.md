@@ -24,8 +24,9 @@ docker build -t publisher-worker publisher-worker/
 |---|---|
 | `DB_URL` | `jdbc:postgresql://host:5432/orders?sslmode=verify-full&sslrootcert=/path/global-bundle.pem` |
 | `DB_USER`, `DB_PASSWORD` | role granted `rds_replication` |
-| `OUTBOX_PREFIX`, `OUTBOX_PUBLICATION`, `OUTBOX_SLOT` | must match the service's `OutboxConfig` |
+| `OUTBOX_PREFIX`, `OUTBOX_PUBLICATION`, `OUTBOX_SLOT` | must match the service's `OutboxConfig` (one outbox) |
 | `OUTBOX_ALLOWED_TOPICS` | `orders.events,audit.*`: topics or `prefix*` the worker may publish to (empty = all, logged as a warning). Exact names must exist or the worker refuses to start |
+| `OUTBOX_NAMES` | serve several outboxes from one worker, configured with `OUTBOX_<NAME>_*` instead of the rows above, except `OUTBOX_PUBLICATION` (see [multi-outbox.md](multi-outbox.md)) |
 | `OUTBOX_CREATE_SLOT` | `true` only on the first deployment. Otherwise a missing slot fails startup (see "Slot missing") |
 | `KAFKA_BOOTSTRAP_SERVERS` | required |
 | any other `KAFKA_*` | becomes a producer property: `KAFKA_SECURITY_PROTOCOL=SASL_SSL` → `security.protocol=SASL_SSL` |
@@ -37,7 +38,7 @@ On start the worker runs `OutboxSetup.ensure()`:
   service writes events. A slot that disappears later is never silently recreated: that would hide lost events.
 
 The worker logs `Now ACTIVE` / `Now STANDBY` on every change. SIGTERM flushes Kafka, confirms, and
-releases the slot, so the standby takes over within `retryDelay`.
+releases the slots (all outboxes in parallel), so the standby takes over within `retryDelay`.
 
 ## Many instances: one active, the rest standby
 

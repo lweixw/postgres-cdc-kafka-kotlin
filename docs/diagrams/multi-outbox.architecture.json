@@ -1,0 +1,279 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "postgres-cdc-kafka-kotlin \u2014 several outboxes",
+    "subtitle": "One prefix + one slot per outbox; every slot sees every message; each publisher keeps only its prefix"
+  },
+  "components": [
+    {
+      "id": "svca",
+      "type": "backend",
+      "label": "Service A",
+      "sublabel": "OutboxWriter",
+      "pos": [
+        40,
+        100
+      ],
+      "size": [
+        130,
+        64
+      ],
+      "tag": "prefix orders"
+    },
+    {
+      "id": "svcb",
+      "type": "backend",
+      "label": "Service B",
+      "sublabel": "OutboxWriter",
+      "pos": [
+        40,
+        240
+      ],
+      "size": [
+        130,
+        64
+      ],
+      "tag": "prefix payments"
+    },
+    {
+      "id": "wal",
+      "type": "database",
+      "label": "WAL",
+      "sublabel": "all messages",
+      "pos": [
+        270,
+        170
+      ],
+      "size": [
+        120,
+        64
+      ]
+    },
+    {
+      "id": "sloto",
+      "type": "database",
+      "label": "orders_outbox",
+      "sublabel": "slot (pgoutput)",
+      "pos": [
+        480,
+        100
+      ],
+      "size": [
+        140,
+        64
+      ]
+    },
+    {
+      "id": "slotp",
+      "type": "database",
+      "label": "payments_outbox",
+      "sublabel": "slot (pgoutput)",
+      "pos": [
+        480,
+        240
+      ],
+      "size": [
+        140,
+        64
+      ]
+    },
+    {
+      "id": "pubn",
+      "type": "database",
+      "label": "outbox_pub",
+      "sublabel": "publication",
+      "pos": [
+        270,
+        380
+      ],
+      "size": [
+        120,
+        64
+      ],
+      "tag": "shared, empty"
+    },
+    {
+      "id": "pubo",
+      "type": "backend",
+      "label": "OutboxPublisher",
+      "sublabel": "keeps orders",
+      "pos": [
+        740,
+        100
+      ],
+      "size": [
+        150,
+        64
+      ]
+    },
+    {
+      "id": "pubp",
+      "type": "backend",
+      "label": "OutboxPublisher",
+      "sublabel": "keeps payments",
+      "pos": [
+        740,
+        240
+      ],
+      "size": [
+        150,
+        64
+      ]
+    },
+    {
+      "id": "standby",
+      "type": "backend",
+      "label": "worker replica 2",
+      "sublabel": "retries each slot",
+      "pos": [
+        740,
+        400
+      ],
+      "size": [
+        150,
+        64
+      ],
+      "tag": "55006 \u2192 retry"
+    },
+    {
+      "id": "topico",
+      "type": "messagebus",
+      "label": "orders.events",
+      "sublabel": "allowedTopics",
+      "pos": [
+        990,
+        100
+      ],
+      "size": [
+        140,
+        64
+      ]
+    },
+    {
+      "id": "topicp",
+      "type": "messagebus",
+      "label": "payments.events",
+      "sublabel": "allowedTopics",
+      "pos": [
+        990,
+        240
+      ],
+      "size": [
+        140,
+        64
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "Postgres (one database)",
+      "wraps": [
+        "wal",
+        "sloto",
+        "slotp",
+        "pubn"
+      ]
+    },
+    {
+      "kind": "security-group",
+      "label": "worker replica 1 (active)",
+      "wraps": [
+        "pubo",
+        "pubp"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "from": "svca",
+      "to": "wal",
+      "label": "emit",
+      "variant": "emphasis"
+    },
+    {
+      "from": "svcb",
+      "to": "wal",
+      "label": "emit",
+      "variant": "emphasis"
+    },
+    {
+      "from": "wal",
+      "to": "sloto",
+      "variant": "emphasis"
+    },
+    {
+      "from": "wal",
+      "to": "slotp",
+      "variant": "emphasis"
+    },
+    {
+      "from": "sloto",
+      "to": "pubo",
+      "label": "stream",
+      "variant": "emphasis"
+    },
+    {
+      "from": "slotp",
+      "to": "pubp",
+      "label": "stream",
+      "variant": "emphasis"
+    },
+    {
+      "from": "pubo",
+      "to": "topico",
+      "variant": "emphasis"
+    },
+    {
+      "from": "pubp",
+      "to": "topicp",
+      "variant": "emphasis"
+    },
+    {
+      "from": "standby",
+      "to": "slotp",
+      "label": "busy \u2192 retry",
+      "variant": "security",
+      "fromSide": "left",
+      "toSide": "bottom",
+      "via": [
+        [
+          550,
+          432
+        ]
+      ]
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Rules",
+      "items": [
+        "One slot per prefix: never share a slot or a prefix between outboxes",
+        "Prefix is an exact tag; writer and publisher must use the same value",
+        "Publication is required by pgoutput but stays empty; outboxes may share it",
+        "Ordering holds within one outbox, not across outboxes"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Publisher patterns",
+      "items": [
+        "One worker, several outboxes (OUTBOX_NAMES): fewer deployments; a crash pauses all until replica 2 takes over",
+        "One deployment per outbox: full failure isolation for high-volume or critical outboxes",
+        "Embedded in the service: no extra deployment; publishing stops when the service is down",
+        "One outbox, many topics: simplest when ordering and stall isolation across topics don't matter"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Costs",
+      "items": [
+        "Every slot receives every logical message; Postgres decodes the WAL once per slot",
+        "Each slot holds its own WAL; the slot-lag alarm covers the worst one",
+        "About 2 WAL senders per slot: raise max_replication_slots / max_wal_senders"
+      ]
+    }
+  ]
+}

@@ -16,6 +16,7 @@ Diagrams: `docs/diagrams/outbox-architecture.html` (components) and `docs/diagra
 (primary failover to a promoted standby). Sources are the `*.json` files next to them.
 
 Operations (multi-instance behaviour, takeover times, WAL growth, alarms, runbooks): [`docs/operations.md`](docs/operations.md).
+Several outboxes in one database and publisher deployment patterns: [`docs/multi-outbox.md`](docs/multi-outbox.md).
 
 Requires PostgreSQL 17+ (failover slots) and Java 21+.
 
