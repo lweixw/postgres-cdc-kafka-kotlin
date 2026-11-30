@@ -82,6 +82,8 @@ class OutboxPublisher(
 
     @Volatile private var running = false
     private var thread: Thread? = null
+    /** Set by [close]; a later [start] throws, so a shutdown that races a start never leaves a publisher running. */
+    private var closed = false
 
     /**
      * True while this instance holds the slot and streams it. Postgres is the source of truth: every
@@ -95,10 +97,11 @@ class OutboxPublisher(
      * Starts publishing in a background thread. Refuses to start (throws) if a topic listed by exact name
      * in [OutboxConfig.allowedTopics] does not exist. If Kafka cannot be reached, it starts anyway (so a
      * service can boot during a Kafka outage) and each session checks the topics before streaming.
-     * Prefix entries (`orders.*`) cannot be checked up front.
+     * Prefix entries (`orders.*`) cannot be checked up front. Throws after [close]: a publisher is not restartable.
      */
     @Synchronized
     fun start() {
+        check(!closed) { "publisher is closed" }
         check(thread == null) { "already started" }
         if (config.allowedTopics.isEmpty()) {
             log.warn("OutboxConfig.allowedTopics is empty: any database role can publish to any topic through slot {}", config.slot)
@@ -121,6 +124,7 @@ class OutboxPublisher(
      */
     @Synchronized
     override fun close() {
+        closed = true
         running = false
         thread?.let { t ->
             t.join(SHUTDOWN_TIMEOUT.toMillis())
