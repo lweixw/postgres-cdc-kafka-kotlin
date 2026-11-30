@@ -55,4 +55,18 @@ listOf(18, 19).forEach { major ->
     }
 }
 
-publishing { publications { create<MavenPublication>("lib") { from(components["java"]) } } }
+publishing {
+    publications {
+        create<MavenPublication>("lib") {
+            from(components["java"])
+            pom {
+                licenses {
+                    license {
+                        name.set("The Apache License, Version 2.0")
+                        url.set("https://www.apache.org/licenses/LICENSE-2.0.txt")
+                    }
+                }
+            }
+        }
+    }
+}

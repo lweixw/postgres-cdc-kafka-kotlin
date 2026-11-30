@@ -189,3 +189,7 @@ docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-s
   --formatter-property print.headers=true --timeout-ms 5000
 docker compose down          # tear down
 ```
+
+## License
+
+Copyright 2026 lweixw. Licensed under the [Apache License, Version 2.0](LICENSE).
