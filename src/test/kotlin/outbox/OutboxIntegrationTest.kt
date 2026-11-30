@@ -1,0 +1,276 @@
+package outbox
+
+import org.apache.kafka.clients.consumer.ConsumerConfig
+import org.apache.kafka.clients.consumer.ConsumerRecord
+import org.apache.kafka.clients.consumer.KafkaConsumer
+import org.apache.kafka.common.serialization.ByteArrayDeserializer
+import org.jetbrains.exposed.v1.jdbc.Database
+import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.junit.jupiter.api.AfterAll
+import org.junit.jupiter.api.BeforeAll
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.TestInstance
+import org.testcontainers.kafka.KafkaContainer
+import org.testcontainers.postgresql.PostgreSQLContainer
+import java.sql.Connection
+import java.sql.DriverManager
+import java.time.Duration
+import java.util.Properties
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+class OutboxIntegrationTest {
+    private val postgres = PostgreSQLContainer("postgres:17")
+        .withCommand("postgres", "-c", "wal_level=logical", "-c", "wal_sender_timeout=10s")
+    private val kafka = KafkaContainer("apache/kafka:4.4.0")
+    private val counter = AtomicInteger()
+
+    @BeforeAll
+    fun start() {
+        postgres.start()
+        kafka.start()
+    }
+
+    @AfterAll
+    fun stop() {
+        kafka.stop()
+        postgres.stop()
+    }
+
+    /** Each test gets its own slot/publication/prefix/topic so tests are independent. */
+    private fun newOutbox(): Pair<OutboxConfig, String> {
+        val n = counter.incrementAndGet()
+        // Test container has no standbys; failover flag is still exercised by verify().
+        val config = OutboxConfig(prefix = "outbox$n", publication = "pub$n", slot = "slot$n")
+        connect().use { OutboxSetup(config).ensure(it) }
+        return config to "topic$n"
+    }
+
+    private fun connect(user: String = postgres.username, password: String = postgres.password): Connection =
+        DriverManager.getConnection(postgres.jdbcUrl, user, password)
+
+    private fun publisher(config: OutboxConfig) = OutboxPublisher(
+        jdbcUrl = postgres.jdbcUrl,
+        pgProperties = Properties().apply { put("user", postgres.username); put("password", postgres.password) },
+        kafkaProperties = Properties().apply { put("bootstrap.servers", kafka.bootstrapServers) },
+        config = config,
+        retryDelay = Duration.ofMillis(500),
+        statusInterval = Duration.ofSeconds(1),
+    ).also { it.start() }
+
+    private fun inTx(block: (Connection) -> Unit) = connect().use { c ->
+        c.autoCommit = false
+        block(c)
+        c.commit()
+    }
+
+    private fun consume(topic: String, count: Int, timeout: Duration = Duration.ofSeconds(60)): List<ConsumerRecord<ByteArray, ByteArray>> {
+        val props = Properties().apply {
+            put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, kafka.bootstrapServers)
+            put(ConsumerConfig.GROUP_ID_CONFIG, UUID.randomUUID().toString())
+            put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest")
+        }
+        KafkaConsumer(props, ByteArrayDeserializer(), ByteArrayDeserializer()).use { consumer ->
+            consumer.subscribe(listOf(topic))
+            val records = mutableListOf<ConsumerRecord<ByteArray, ByteArray>>()
+            val deadline = System.nanoTime() + timeout.toNanos()
+            while (records.size < count && System.nanoTime() < deadline) {
+                records += consumer.poll(Duration.ofMillis(500))
+            }
+            // Short extra poll to catch unexpected extra records.
+            records += consumer.poll(Duration.ofSeconds(2))
+            return records
+        }
+    }
+
+    private fun ConsumerRecord<ByteArray, ByteArray>.id() =
+        String(headers().lastHeader(OutboxPublisher.ID_HEADER).value())
+
+    @Test
+    fun `publishes committed events in order with key and headers, skips rolled back ones`() {
+        val (config, topic) = newOutbox()
+        val writer = OutboxWriter(config)
+        val events = (1..5).map {
+            OutboxEvent(topic, "k".toByteArray(), "payload-$it".toByteArray(), mapOf("trace" to "t$it".toByteArray()))
+        }
+        publisher(config).use {
+            inTx { writer.write(it, events.take(3)) }
+            connect().use { c ->
+                c.autoCommit = false
+                writer.write(c, OutboxEvent(topic, null, "rolled-back".toByteArray()))
+                c.rollback()
+            }
+            inTx { writer.write(it, events.drop(3)) }
+
+            val records = consume(topic, 5)
+            assertEquals(events.map { it.id.toString() }, records.map { it.id() })
+            assertEquals(events.map { String(it.payload) }, records.map { String(it.value()) })
+            assertTrue(records.all { String(it.key()) == "k" })
+            assertEquals("t1", String(records[0].headers().lastHeader("trace").value()))
+        }
+    }
+
+    @Test
+    fun `works inside an Exposed transaction`() {
+        val (config, topic) = newOutbox()
+        val db = Database.connect(postgres.jdbcUrl, user = postgres.username, password = postgres.password)
+        val event = OutboxEvent(topic, null, "from-exposed".toByteArray())
+        publisher(config).use {
+            transaction(db) {
+                OutboxWriter(config).write(connection.connection as Connection, event)
+            }
+            val records = consume(topic, 1)
+            assertEquals(listOf(event.id.toString()), records.map { it.id() })
+            assertNull(records[0].key())
+        }
+    }
+
+    @Test
+    fun `large payload survives`() {
+        val (config, topic) = newOutbox()
+        val payload = ByteArray(900_000) { (it % 251).toByte() }
+        publisher(config).use {
+            inTx { OutboxWriter(config).write(it, OutboxEvent(topic, null, payload)) }
+            assertContentEquals(payload, consume(topic, 1).single().value())
+        }
+    }
+
+    @Test
+    fun `events written while publisher is down are published on restart without loss`() {
+        val (config, topic) = newOutbox()
+        val writer = OutboxWriter(config)
+        val first = OutboxEvent(topic, null, "first".toByteArray())
+        val second = OutboxEvent(topic, null, "second".toByteArray())
+        publisher(config).use {
+            inTx { writer.write(it, first) }
+            assertEquals(1, consume(topic, 1).size)
+        }
+        inTx { writer.write(it, second) }
+        publisher(config).use {
+            val ids = consume(topic, 2).map { it.id() }
+            // Graceful close confirmed `first`, so it is not replayed.
+            assertEquals(listOf(first.id.toString(), second.id.toString()), ids)
+        }
+    }
+
+    @Test
+    fun `second publisher stands by and takes over when the active one stops`() {
+        val (config, topic) = newOutbox()
+        val writer = OutboxWriter(config)
+        val a = OutboxEvent(topic, null, "a".toByteArray())
+        val b = OutboxEvent(topic, null, "b".toByteArray())
+        val active = publisher(config)
+        Thread.sleep(2000) // let the first publisher acquire the slot
+        publisher(config).use {
+            inTx { writer.write(it, a) }
+            assertEquals(listOf(a.id.toString()), consume(topic, 1).map { it.id() })
+            active.close()
+            inTx { writer.write(it, b) }
+            assertEquals(listOf(a.id.toString(), b.id.toString()), consume(topic, 2).map { it.id() })
+        }
+    }
+
+    @Test
+    fun `slot advances while outbox is idle and other tables change`() {
+        val (config, _) = newOutbox()
+        connect().use { it.createStatement().execute("CREATE TABLE IF NOT EXISTS other (v int)") }
+        publisher(config).use {
+            Thread.sleep(2000)
+            val before = confirmedFlush(config.slot)
+            val deadline = System.nanoTime() + Duration.ofSeconds(45).toNanos()
+            var after = before
+            while (after <= before && System.nanoTime() < deadline) {
+                connect().use { it.createStatement().execute("INSERT INTO other VALUES (1)") }
+                Thread.sleep(1000)
+                after = confirmedFlush(config.slot)
+            }
+            assertTrue(after > before, "confirmed_flush_lsn did not advance: $before -> $after")
+        }
+    }
+
+    @Test
+    fun `application role without special privileges can emit outbox messages`() {
+        val (config, topic) = newOutbox()
+        connect().use { c ->
+            c.createStatement().execute("DO $$ BEGIN CREATE ROLE app LOGIN PASSWORD 'app'; EXCEPTION WHEN duplicate_object THEN NULL; END $$")
+        }
+        val event = OutboxEvent(topic, null, "from-app-role".toByteArray())
+        publisher(config).use {
+            connect("app", "app").use { c ->
+                c.autoCommit = false
+                OutboxWriter(config).write(c, event)
+                c.commit()
+            }
+            assertEquals(listOf(event.id.toString()), consume(topic, 1).map { it.id() })
+        }
+    }
+
+    @Test
+    fun `events whose Kafka send failed are not confirmed and are replayed once Kafka is back`() {
+        val (config, topic) = newOutbox()
+        val writer = OutboxWriter(config)
+        val warmup = OutboxEvent(topic, null, "warmup".toByteArray())
+        val a = OutboxEvent(topic, "k".toByteArray(), "a".toByteArray())
+        val b = OutboxEvent(topic, "k".toByteArray(), "b".toByteArray())
+        // Short timeouts so a hung broker fails sends within seconds instead of the 120s default.
+        val kafkaProps = Properties().apply {
+            put("bootstrap.servers", kafka.bootstrapServers)
+            put("request.timeout.ms", "1000")
+            put("delivery.timeout.ms", "2000")
+            put("max.block.ms", "2000")
+        }
+        OutboxPublisher(
+            jdbcUrl = postgres.jdbcUrl,
+            pgProperties = Properties().apply { put("user", postgres.username); put("password", postgres.password) },
+            kafkaProperties = kafkaProps,
+            config = config,
+            retryDelay = Duration.ofMillis(500),
+            statusInterval = Duration.ofSeconds(1),
+        ).use { publisher ->
+            publisher.start()
+            inTx { writer.write(it, warmup) }
+            assertEquals(listOf(warmup.id.toString()), consume(topic, 1).map { it.id() })
+
+            val docker = kafka.dockerClient
+            docker.pauseContainerCmd(kafka.containerId).exec()
+            val lsnBeforeA: Long
+            try {
+                lsnBeforeA = currentWalLsn()
+                inTx { writer.write(it, a) }
+                inTx { writer.write(it, b) }
+                // Several delivery timeouts → several failed sessions, each replaying a and b from the slot.
+                Thread.sleep(8000)
+                val confirmed = confirmedFlush(config.slot)
+                assertTrue(confirmed <= lsnBeforeA, "slot confirmed $confirmed past unsent events (a starts after $lsnBeforeA)")
+            } finally {
+                docker.unpauseContainerCmd(kafka.containerId).exec()
+            }
+
+            // Same publisher instance recovers on its own and replays a and b, in order.
+            val ids = consume(topic, 3).map { it.id() }.distinct()
+            assertEquals(listOf(warmup.id, a.id, b.id).map { it.toString() }, ids)
+
+            val deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos()
+            while (confirmedFlush(config.slot) <= lsnBeforeA && System.nanoTime() < deadline) Thread.sleep(500)
+            assertTrue(confirmedFlush(config.slot) > lsnBeforeA, "slot did not advance after replay")
+        }
+    }
+
+    private fun currentWalLsn(): Long = connect().use { c ->
+        c.createStatement().executeQuery("SELECT pg_current_wal_lsn() - '0/0'::pg_lsn").use { rs ->
+            rs.next(); rs.getBigDecimal(1).toLong()
+        }
+    }
+
+    private fun confirmedFlush(slot: String): Long = connect().use { c ->
+        c.prepareStatement("SELECT confirmed_flush_lsn - '0/0'::pg_lsn FROM pg_replication_slots WHERE slot_name = ?").use { ps ->
+            ps.setString(1, slot)
+            ps.executeQuery().use { rs -> rs.next(); rs.getBigDecimal(1).toLong() }
+        }
+    }
+}

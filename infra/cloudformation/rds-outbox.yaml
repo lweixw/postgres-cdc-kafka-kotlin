@@ -1,0 +1,70 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Example RDS for PostgreSQL 17 configured for the outbox (logical replication).
+  CloudFormation has no resource type for in-database objects (roles, publications, slots);
+  run infra/sql/bootstrap.sql after the stack is created (CI step, bastion, or a custom resource).
+
+Parameters:
+  Name:
+    Type: String
+    Default: orders
+  DBSubnetGroupName:
+    Type: String
+  VpcSecurityGroupIds:
+    Type: List<AWS::EC2::SecurityGroup::Id>
+
+Resources:
+  OutboxParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Description: !Sub "${Name} postgres17 with logical replication for outbox"
+      Family: postgres17
+      Parameters:
+        # Static: applied at instance creation; an existing instance needs a reboot.
+        rds.logical_replication: "1"
+        max_replication_slots: "10"
+        max_wal_senders: "15"
+        # Caps WAL a stuck slot can retain (MB). When exceeded the slot is invalidated and
+        # events are lost, so alert on slot lag well before this.
+        max_slot_wal_keep_size: "51200"
+        # Only for read-replica promotion with PG17 failover slots:
+        # synchronized_standby_slots: "<physical slot name of the replica>"
+
+  # Optional replica parameter group (PG17 failover slot sync):
+  # ReplicaParameterGroup:
+  #   Type: AWS::RDS::DBParameterGroup
+  #   Properties:
+  #     Description: outbox replica
+  #     Family: postgres17
+  #     Parameters:
+  #       rds.logical_replication: "1"
+  #       sync_replication_slots: "1"
+  #       hot_standby_feedback: "1"
+  #       rds.logical_slot_sync_dbname: !Ref Name
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Ref Name
+      Engine: postgres
+      EngineVersion: "17.11" # pin a current 17.x; bump when RDS auto-upgrades the minor version
+      DBInstanceClass: db.m7g.large
+      AllocatedStorage: "100"
+      StorageType: gp3
+      DBName: !Ref Name
+      MasterUsername: postgres
+      ManageMasterUserPassword: true # password in Secrets Manager
+      DBParameterGroupName: !Ref OutboxParameterGroup
+      MultiAZ: true
+      DBSubnetGroupName: !Ref DBSubnetGroupName
+      VPCSecurityGroups: !Ref VpcSecurityGroupIds
+      StorageEncrypted: true
+      BackupRetentionPeriod: 7
+
+Outputs:
+  Endpoint:
+    Value: !GetAtt Database.Endpoint.Address
+  MasterSecretArn:
+    Value: !GetAtt Database.MasterUserSecret.SecretArn

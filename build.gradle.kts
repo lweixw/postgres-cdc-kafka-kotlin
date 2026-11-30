@@ -1,0 +1,40 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
+plugins {
+    kotlin("jvm") version "2.4.21"
+    `java-library`
+    `maven-publish`
+}
+
+group = "outbox"
+version = "0.1.0-SNAPSHOT"
+
+repositories { mavenCentral() }
+
+dependencies {
+    api("org.apache.kafka:kafka-clients:4.4.0")
+    api("org.postgresql:postgresql:42.7.15")
+    implementation("org.slf4j:slf4j-api:2.0.20")
+
+    testImplementation(kotlin("test"))
+    testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+    testImplementation("org.testcontainers:testcontainers:2.0.5")
+    testImplementation("org.testcontainers:testcontainers-postgresql:2.0.5")
+    testImplementation("org.testcontainers:testcontainers-kafka:2.0.5")
+    testImplementation("org.testcontainers:testcontainers-junit-jupiter:2.0.5")
+    testImplementation("org.jetbrains.exposed:exposed-jdbc:1.6.1")
+    testRuntimeOnly("org.slf4j:slf4j-simple:2.0.20")
+}
+
+// Library bytecode targets Java 21 so services on 21+ can consume it.
+kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_21) } }
+java {
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
+    withSourcesJar()
+}
+
+tasks.test { useJUnitPlatform() }
+
+publishing { publications { create<MavenPublication>("lib") { from(components["java"]) } } }
