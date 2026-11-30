@@ -25,7 +25,7 @@ import kotlin.test.assertTrue
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class MissingTopicIntegrationTest {
-    private val postgres = PostgreSQLContainer("postgres:17").withCommand("postgres", "-c", "wal_level=logical")
+    private val postgres = PostgreSQLContainer(POSTGRES_IMAGE).withCommand("postgres", "-c", "wal_level=logical")
     private val kafka = KafkaContainer("apache/kafka:4.4.0").withEnv("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false")
 
     @BeforeAll

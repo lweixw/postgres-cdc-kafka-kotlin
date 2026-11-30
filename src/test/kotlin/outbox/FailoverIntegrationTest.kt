@@ -28,7 +28,7 @@ import kotlin.test.assertTrue
 class FailoverIntegrationTest {
     private val network = Network.newNetwork()
     private val kafka = KafkaContainer("apache/kafka:4.4.0")
-    private val primary = PostgreSQLContainer("postgres:17")
+    private val primary = PostgreSQLContainer(POSTGRES_IMAGE)
         .withNetwork(network)
         .withNetworkAliases("primary")
         .withCommand("postgres", "-c", "wal_level=logical", "-c", "wal_sender_timeout=10s")
@@ -94,9 +94,9 @@ class FailoverIntegrationTest {
 
     private fun startPrimaryAndStandby() {
         primary.start()
-        // The official image only allows local replication connections.
+        // The official image only allows local replication connections. $PGDATA differs per major (18+ moved it).
         primary.execInContainer(
-            "bash", "-c", "echo 'host replication all all scram-sha-256' >> /var/lib/postgresql/data/pg_hba.conf"
+            "bash", "-c", "echo 'host replication all all scram-sha-256' >> \"${'$'}PGDATA/pg_hba.conf\""
         )
         connect(primary.jdbcUrl).use { it.createStatement().execute("SELECT pg_reload_conf()") }
 
@@ -105,7 +105,7 @@ class FailoverIntegrationTest {
         val db = primary.databaseName
         val script = """
             set -e
-            D=/var/lib/postgresql/data
+            D="${'$'}PGDATA"
             rm -rf "${'$'}D"/* && mkdir -p "${'$'}D" && chown postgres:postgres "${'$'}D" && chmod 700 "${'$'}D"
             # -R writes standby.signal and primary_conninfo (with dbname, needed for slot sync); -C -S creates
             # the physical slot the standby streams from, which the primary lists in synchronized_standby_slots.
@@ -114,7 +114,7 @@ class FailoverIntegrationTest {
             exec gosu postgres postgres -D "${'$'}D" -c wal_level=logical -c hot_standby_feedback=on \
               -c sync_replication_slots=on -c wal_sender_timeout=10s
         """.trimIndent()
-        standby = GenericContainer("postgres:17")
+        standby = GenericContainer(POSTGRES_IMAGE)
             .withNetwork(network)
             .withExposedPorts(5432)
             .withCreateContainerCmdModifier { it.withEntrypoint("bash", "-c", script) }

@@ -18,7 +18,7 @@ Diagrams: `docs/diagrams/outbox-architecture.html` (components) and `docs/diagra
 Operations (multi-instance behaviour, takeover times, WAL growth, alarms, runbooks): [`docs/operations.md`](docs/operations.md).
 Several outboxes in one database and publisher deployment patterns: [`docs/multi-outbox.md`](docs/multi-outbox.md).
 
-Requires PostgreSQL 17+ (failover slots) and Java 21+.
+Requires PostgreSQL 17+ (failover slots; tested on 17, 18 and 19) and Java 21+.
 
 ## Usage
 
@@ -182,6 +182,7 @@ times, WAL growth when publishers are down, CloudWatch alarms (`infra/terraform/
 
 ```
 ./gradlew test               # Testcontainers: postgres:17 + apache/kafka:4.4.0, needs Docker
+./gradlew testPg18 testPg19   # same suite against postgres:18 and postgres:19
 ./gradlew :examples:e2eTest  # docker-compose stack; left running so the event can be inspected
 docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 \
   --topic orders.events --from-beginning --formatter-property print.key=true \

@@ -31,7 +31,7 @@ import kotlin.test.assertTrue
 
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class OutboxIntegrationTest {
-    private val postgres = PostgreSQLContainer("postgres:17")
+    private val postgres = PostgreSQLContainer(POSTGRES_IMAGE)
         // Each test creates its own slot; the default max_replication_slots (10) is too few for the suite.
         .withCommand(
             "postgres", "-c", "wal_level=logical", "-c", "wal_sender_timeout=10s",

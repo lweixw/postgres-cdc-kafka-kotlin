@@ -43,4 +43,16 @@ java {
 
 tasks.test { useJUnitPlatform() }
 
+// The same suite against newer Postgres majors (default is 17): ./gradlew testPg18 testPg19
+listOf(18, 19).forEach { major ->
+    tasks.register<Test>("testPg$major") {
+        description = "Runs the tests against postgres:$major."
+        group = "verification"
+        testClassesDirs = sourceSets.test.get().output.classesDirs
+        classpath = sourceSets.test.get().runtimeClasspath
+        useJUnitPlatform()
+        systemProperty("outbox.test.postgresImage", "postgres:$major")
+    }
+}
+
 publishing { publications { create<MavenPublication>("lib") { from(components["java"]) } } }
