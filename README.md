@@ -12,7 +12,8 @@ Transactional outbox for Postgres → Kafka, in Kotlin, using only `pgjdbc` and 
   and take over when the active one goes away. `OutboxPublisher.isActive` shows which one holds it.
 
 Diagrams: `docs/diagrams/outbox-architecture.html` (components) and `docs/diagrams/outbox-sequence.html`
-(subscribe → write → publish/confirm → idle → failure/replay → partition). Sources are the `*.json` files next to them.
+(subscribe → write → publish/confirm → idle → failure/replay → partition), and `docs/diagrams/failover-sequence.html`
+(primary failover to a promoted standby). Sources are the `*.json` files next to them.
 
 Operations (multi-instance behaviour, takeover times, WAL growth, alarms, runbooks): [`docs/operations.md`](docs/operations.md).
 

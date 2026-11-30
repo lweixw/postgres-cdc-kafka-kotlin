@@ -1,0 +1,243 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "postgres-cdc-kafka-kotlin \u2014 database failover",
+    "subtitle": "PG17 failover slot survives promotion: the publisher resumes on the standby with duplicates, never gaps",
+    "viewBox": [
+      760,
+      912
+    ]
+  },
+  "participants": [
+    {
+      "id": "app",
+      "type": "backend",
+      "label": "Service app",
+      "sublabel": "OutboxWriter"
+    },
+    {
+      "id": "primary",
+      "type": "database",
+      "label": "Primary",
+      "sublabel": "PG17 + slot"
+    },
+    {
+      "id": "standby",
+      "type": "database",
+      "label": "Standby",
+      "sublabel": "synced slot"
+    },
+    {
+      "id": "endpoint",
+      "type": "cloud",
+      "label": "Endpoint",
+      "sublabel": "RDS DNS"
+    },
+    {
+      "id": "pub",
+      "type": "backend",
+      "label": "Publisher",
+      "sublabel": "worker"
+    },
+    {
+      "id": "kafka",
+      "type": "messagebus",
+      "label": "Kafka",
+      "sublabel": "topic"
+    }
+  ],
+  "segments": [
+    {
+      "from": 160,
+      "to": 290,
+      "label": "01 Replicate"
+    },
+    {
+      "from": 305,
+      "to": 495,
+      "label": "02 Normal"
+    },
+    {
+      "from": 510,
+      "to": 632,
+      "label": "03 Failover"
+    },
+    {
+      "from": 647,
+      "to": 832,
+      "label": "04 Resume"
+    }
+  ],
+  "messages": [
+    {
+      "from": "standby",
+      "to": "primary",
+      "y": 200,
+      "label": "stream WAL",
+      "variant": "default"
+    },
+    {
+      "from": "standby",
+      "to": "primary",
+      "y": 232,
+      "label": "sync slot",
+      "variant": "dashed"
+    },
+    {
+      "from": "primary",
+      "to": "pub",
+      "y": 264,
+      "label": "decode \u2264 standby LSN",
+      "variant": "security"
+    },
+    {
+      "from": "app",
+      "to": "primary",
+      "y": 345,
+      "label": "commit + emit",
+      "variant": "emphasis"
+    },
+    {
+      "from": "primary",
+      "to": "standby",
+      "y": 377,
+      "label": "WAL",
+      "variant": "default"
+    },
+    {
+      "from": "primary",
+      "to": "pub",
+      "y": 409,
+      "label": "B / M / C",
+      "variant": "emphasis"
+    },
+    {
+      "from": "pub",
+      "to": "kafka",
+      "y": 441,
+      "label": "send",
+      "variant": "emphasis"
+    },
+    {
+      "from": "pub",
+      "to": "primary",
+      "y": 473,
+      "label": "confirm LSN",
+      "variant": "dashed"
+    },
+    {
+      "from": "primary",
+      "to": "endpoint",
+      "y": 545,
+      "label": "primary dies",
+      "variant": "security"
+    },
+    {
+      "from": "endpoint",
+      "to": "standby",
+      "y": 577,
+      "label": "pg_promote",
+      "variant": "security"
+    },
+    {
+      "from": "endpoint",
+      "to": "pub",
+      "y": 609,
+      "label": "now \u2192 standby",
+      "variant": "dashed"
+    },
+    {
+      "from": "pub",
+      "to": "endpoint",
+      "y": 682,
+      "label": "reconnect",
+      "variant": "emphasis"
+    },
+    {
+      "from": "endpoint",
+      "to": "standby",
+      "y": 714,
+      "label": "START_REPLICATION",
+      "variant": "emphasis"
+    },
+    {
+      "from": "standby",
+      "to": "pub",
+      "y": 746,
+      "label": "replay from synced LSN",
+      "variant": "return"
+    },
+    {
+      "from": "pub",
+      "to": "kafka",
+      "y": 778,
+      "label": "resend (dups ok)",
+      "variant": "emphasis"
+    },
+    {
+      "from": "app",
+      "to": "standby",
+      "y": 810,
+      "label": "new writes",
+      "variant": "emphasis"
+    }
+  ],
+  "activations": [
+    {
+      "participant": "primary",
+      "from": 195,
+      "to": 520,
+      "type": "database"
+    },
+    {
+      "participant": "standby",
+      "from": 572,
+      "to": 822,
+      "type": "database"
+    },
+    {
+      "participant": "pub",
+      "from": 404,
+      "to": 480,
+      "type": "backend"
+    },
+    {
+      "participant": "pub",
+      "from": 677,
+      "to": 784,
+      "type": "backend"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Required settings",
+      "items": [
+        "Slot created with failover = true (always, here)",
+        "Standby: sync_replication_slots, hot_standby_feedback, primary_slot_name, dbname in primary_conninfo (RDS: rds.logical_slot_sync_dbname)",
+        "Primary: synchronized_standby_slots = standby's physical slot",
+        "Publisher DB_URL points at the endpoint that moves on failover"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "What survives",
+      "items": [
+        "Synced slot becomes usable on promotion; publisher reconnects on its own",
+        "Replays from the synced position: duplicates, never gaps (consumers dedupe on outbox-id)",
+        "Slot only syncs after the publisher consumed past the standby's start; check failover_ready before relying on it",
+        "Covered by FailoverIntegrationTest (kill primary, promote, all events arrive)"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "When it breaks",
+      "items": [
+        "No synced slot: publishers keep retrying without streaming; ensure() refuses to recreate it without OUTBOX_CREATE_SLOT (Slot missing runbook)",
+        "No synchronized_standby_slots: an event can reach Kafka for a transaction the standby never got (phantom)",
+        "Logical replication target (CREATE SUBSCRIPTION, DMS): no outbox messages, no slot; history lost"
+      ]
+    }
+  ]
+}

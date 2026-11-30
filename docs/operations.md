@@ -224,6 +224,8 @@ from the rows.
 
 ## Database failover
 
+Diagram: [`docs/diagrams/failover-sequence.html`](diagrams/failover-sequence.html) (source `failover.sequence.json`).
+
 The outbox survives a primary failover when the standby is a **physical** replica and holds a synced
 copy of the slot (PG17 failover slots). This covers an RDS read replica, a Multi-AZ DB cluster reader, or
 a self-managed streaming standby.
