@@ -164,6 +164,7 @@ High availability:
 
 - **Multi-AZ DB instance** (classic standby): AWS documentation doesn't say whether logical slots
   survive a Multi-AZ failover. **Verify this with a reboot-with-failover test before relying on it.**
+  [`infra/aws-validation`](infra/aws-validation/README.md) is a harness for that and for the two options below.
 - **Multi-AZ DB cluster**: RDS copies logical slots from the writer to the readers (14.8+/15.3+).
 - **Read-replica promotion (PG17)**: on the replica set `sync_replication_slots = 1`,
   `hot_standby_feedback = 1` and `rds.logical_slot_sync_dbname = <db>`. On the primary set

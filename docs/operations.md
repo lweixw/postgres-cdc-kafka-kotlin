@@ -143,7 +143,7 @@ left before invalidation.
   On RDS, revoking EXECUTE from PUBLIC is likely not possible (the function is owned by `rdsadmin`).
 - **Publisher credentials are highly sensitive.** `rds_replication` lets the role create its own slot and
   decode every row change in the database, and drop or advance the outbox slot (losing events). Keep them
-  in Secrets Manager. Prefer worker mode so service pods never hold them.
+  in Secrets Manager. Prefer worker mode so service pods never hold them. See "Publisher credentials" below.
 - **TLS.** Use `sslmode=verify-full` with the RDS CA bundle; `require` does not authenticate the server.
   For Kafka use `SASL_SSL`.
 - **Envelopes are untrusted input.** The publisher skips messages above `maxEventBytes` before copying
@@ -152,6 +152,46 @@ left before invalidation.
   mind. Undecodable envelopes are logged without echoing their content.
 - **Kafka ACLs** limiting the publisher's principal to the outbox topics are safe to use: a forged event
   for an unauthorized topic is skipped with an ERROR log, not retried.
+
+### Publisher credentials
+
+- **Store** the password in Secrets Manager. Create it without putting it in Terraform state:
+  `password_wo` in `infra/terraform/main.tf`, or let Secrets Manager generate it. Only the worker's task
+  or pod role may read the secret; the services don't need it.
+- **Inject** the secret's `username` and `password` at start as `DB_USER` and `DB_PASSWORD`: `secrets` in
+  the ECS task definition (`<arn>:username::`, `<arn>:password::`), or External Secrets / Secrets Store
+  CSI on Kubernetes. Take both from the secret: with rotation the username changes too. Never bake them
+  into images, tfvars or CI logs.
+- **Least privilege:** `LOGIN` plus `rds_replication`, no table grants, `CONNECT` only on the outbox
+  database, and `rds.force_ssl = 1`.
+
+**Rotation: use the alternating-users strategy.** The worker reads `DB_USER` and `DB_PASSWORD` once, at
+start. Open connections survive a password change, but the next reconnect fails to authenticate, and
+reconnects happen at the worst times: database failover, lease loss, a network blip. Single-user rotation
+would leave every worker unable to reconnect until restarted.
+
+With Secrets Manager's alternating-users rotation there are two users, `outbox_publisher` and
+`outbox_publisher_clone`. Each rotation changes the password of the user that is *not* current and points
+the secret (username and password) at it, so the credentials a running worker holds stay valid until the
+next rotation.
+
+1. Create `outbox_publisher_clone` yourself before enabling rotation, with the same `LOGIN`,
+   `rds_replication` and `CONNECT` grants as `outbox_publisher` (in `infra/terraform/main.tf`, next to
+   it). Otherwise the first rotation creates it as a member of `outbox_publisher` rather than with its own
+   `rds_replication` grant. Check that it can stream
+   (`psql "replication=database user=outbox_publisher_clone ..." -c "IDENTIFY_SYSTEM"`). Replication
+   slots have no owner, so either user can stream the outbox slot.
+2. The rotation function logs in as an admin user to change the passwords. The publisher secret must be
+   the JSON it expects: `engine` (`postgres`), `host`, `username`, `password` and `masterarn`, the ARN of
+   that admin's secret (e.g. the RDS master secret); `port` and `dbname` are optional. Otherwise the
+   first rotation fails and nothing changes.
+3. Rotate no more often than you restart the workers. Every worker must restart, and so read the
+   current secret, between two rotations. Most deployments do this anyway. Otherwise schedule a rolling
+   restart after each rotation (EventBridge on the rotation event).
+4. Restart one worker at a time: the standby takes over within `retryDelay`.
+
+A worker still holding a password older than the previous rotation fails its next reconnect with
+`password authentication failed`. Restarting it fixes that.
 
 ## Runbooks
 
