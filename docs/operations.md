@@ -109,14 +109,17 @@ Two inputs. Measure the first and decide the second:
 ```
 max_slot_wal_keep_size (MiB) = R × T
 allocated storage            ≥ data and indexes at peak, plus growth until the next resize
-                             + 2 GiB   normal WAL: max(max_wal_size, wal_keep_size), both 2048 MB on RDS
+                             + 6 GiB   normal WAL: max(max_wal_size, wal_keep_size); check with SHOW max_wal_size
                              + R × T   WAL a stuck slot pins
-                             + 2 GiB   overshoot: the cap is enforced at checkpoints, up to max_wal_size later
+                             + 6 GiB   overshoot: the cap is enforced at checkpoints, up to max_wal_size later
                              + the free-storage alarm threshold
 ```
 
+Use the live `SHOW max_wal_size`, not the parameter group: on our db.m7g.large (PostgreSQL 18.3) the
+parameter group showed 2048 MB but the server ran with 6144 MB.
+
 The infra examples use R = 2 MiB/s, T = 4 h and 60 GiB of data: the cap is 2 × 14,400 = 28,800 MiB and
-storage is 60 + 2 + 28.1 + 2 + 20 = 112.1, rounded up to 113 GiB. Terraform computes both from
+storage is 60 + 6 + 28.1 + 6 + 20 = 120.1, rounded up to 121 GiB. Terraform computes both from
 `peak_wal_mib_per_second`, `publisher_outage_hours` and `data_size_gib`; the CloudFormation defaults are worked out by hand.
 
 - **Set the cap.** RDS's default `max_slot_wal_keep_size` is -1 (no cap): a stuck slot would fill the disk

@@ -62,9 +62,10 @@ locals {
 
   # max_slot_wal_keep_size: the WAL a stuck slot may pin before Postgres invalidates it.
   slot_wal_cap_mib = ceil(var.peak_wal_mib_per_second * var.publisher_outage_hours * 3600)
-  # Data, normal WAL (max of max_wal_size and wal_keep_size: 2 GiB on RDS), the cap, the overshoot past it
-  # (enforced at checkpoints, up to max_wal_size = 2 GiB later), and the free-storage alarm's margin.
-  allocated_storage_gib = ceil(var.data_size_gib + 2 + local.slot_wal_cap_mib / 1024 + 2 + var.free_storage_critical_bytes / 1073741824)
+  # Data, normal WAL (max of max_wal_size and wal_keep_size), the cap, the overshoot past it (enforced at
+  # checkpoints, up to max_wal_size later), and the free-storage alarm's margin. max_wal_size is 6 GiB: what
+  # SHOW max_wal_size reported on db.m7g.large, though the parameter group says 2048 MB.
+  allocated_storage_gib = ceil(var.data_size_gib + 6 + local.slot_wal_cap_mib / 1024 + 6 + var.free_storage_critical_bytes / 1073741824)
 }
 
 resource "aws_db_parameter_group" "outbox" {
@@ -168,6 +169,9 @@ resource "postgresql_role" "outbox_publisher" {
   login               = true
   password_wo         = var.outbox_publisher_password
   password_wo_version = var.outbox_publisher_password_version
+  lifecycle {
+    ignore_changes = [roles] # granted by postgresql_grant_role below; without this, every later apply revokes it
+  }
 }
 
 # On RDS, REPLICATION is granted via membership in rds_replication.

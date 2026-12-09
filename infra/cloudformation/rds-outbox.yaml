@@ -70,10 +70,10 @@ Resources:
       Engine: postgres
       EngineVersion: "18.3" # the minor version tested in infra/aws-validation; bump when RDS auto-upgrades it
       DBInstanceClass: db.m7g.large
-      # 60 data + 2 normal WAL + 28.1 cap + 2 overshoot + 20 free-storage alarm margin, rounded up.
+      # 60 data + 6 normal WAL + 28.1 cap + 6 overshoot + 20 free-storage alarm margin, rounded up.
       # Storage can only grow: RDS rejects a smaller value on update.
-      AllocatedStorage: "113"
-      MaxAllocatedStorage: 226 # storage autoscaling as a backstop
+      AllocatedStorage: "121"
+      MaxAllocatedStorage: 242 # storage autoscaling as a backstop
       StorageType: gp3
       DBName: !Ref Name
       MasterUsername: postgres
