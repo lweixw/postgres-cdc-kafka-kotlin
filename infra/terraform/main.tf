@@ -56,6 +56,11 @@ variable "data_size_gib" {
   type        = number
   default     = 60
 }
+variable "max_wal_size_gib" {
+  description = "SHOW max_wal_size on the instance, in GiB. Not the parameter group: it showed 2048 MB while db.m7g.large on 18.3 ran with 6 GiB"
+  type        = number
+  default     = 6
+}
 
 locals {
   publication = "${var.name}_outbox" # must match OutboxConfig.publication
@@ -63,9 +68,8 @@ locals {
   # max_slot_wal_keep_size: the WAL a stuck slot may pin before Postgres invalidates it.
   slot_wal_cap_mib = ceil(var.peak_wal_mib_per_second * var.publisher_outage_hours * 3600)
   # Data, normal WAL (max of max_wal_size and wal_keep_size), the cap, the overshoot past it (enforced at
-  # checkpoints, up to max_wal_size later), and the free-storage alarm's margin. max_wal_size is 6 GiB: what
-  # SHOW max_wal_size reported on db.m7g.large, though the parameter group says 2048 MB.
-  allocated_storage_gib = ceil(var.data_size_gib + 6 + local.slot_wal_cap_mib / 1024 + 6 + var.free_storage_critical_bytes / 1073741824)
+  # checkpoints, up to max_wal_size later), and the free-storage alarm's margin.
+  allocated_storage_gib = ceil(var.data_size_gib + var.max_wal_size_gib + local.slot_wal_cap_mib / 1024 + var.max_wal_size_gib + var.free_storage_critical_bytes / 1073741824)
 }
 
 resource "aws_db_parameter_group" "outbox" {
@@ -170,7 +174,9 @@ resource "postgresql_role" "outbox_publisher" {
   password_wo         = var.outbox_publisher_password
   password_wo_version = var.outbox_publisher_password_version
   lifecycle {
-    ignore_changes = [roles] # granted by postgresql_grant_role below; without this, every later apply revokes it
+    # rds_replication is granted by postgresql_grant_role below; without this, every later apply revokes it.
+    # Trade-off: memberships granted outside Terraform no longer show in plan; audit them in pg_auth_members.
+    ignore_changes = [roles]
   }
 }
 

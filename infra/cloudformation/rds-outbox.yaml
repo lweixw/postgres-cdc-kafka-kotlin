@@ -71,7 +71,8 @@ Resources:
       EngineVersion: "18.3" # the minor version tested in infra/aws-validation; bump when RDS auto-upgrades it
       DBInstanceClass: db.m7g.large
       # 60 data + 6 normal WAL + 28.1 cap + 6 overshoot + 20 free-storage alarm margin, rounded up.
-      # Storage can only grow: RDS rejects a smaller value on update.
+      # Storage can only grow: RDS rejects a smaller value on update. On an existing stack, set this to at least
+      # the current size (autoscaling may have grown it) before updating.
       AllocatedStorage: "121"
       MaxAllocatedStorage: 242 # storage autoscaling as a backstop
       StorageType: gp3
