@@ -141,8 +141,8 @@ Parameter group (primary):
 | Parameter | Value | Notes |
 |---|---|---|
 | `rds.logical_replication` | `1` | static, needs a reboot; sets `wal_level = logical` |
-| `max_replication_slots`, `max_wal_senders` | ≥ slots + replicas + headroom | |
-| `max_slot_wal_keep_size` | e.g. `51200` (MB) | caps WAL a stuck slot can pin. If exceeded the slot is **invalidated and events are lost**, so alert well before |
+| `max_replication_slots`, `max_wal_senders` | RDS defaults (20, 35) | fit about 10 outboxes with 2 publisher instances each, worst case included; for more, raise `max_wal_senders` (cheap, one reboot). With embedded publishers every pod counts. See [operations.md](docs/operations.md#slots-and-wal-senders) |
+| `max_slot_wal_keep_size` | peak WAL rate × outage to survive (MB) | RDS default is no cap. Caps WAL a stuck slot can pin; past it the slot is **invalidated and events are lost**, so alert well before. See [Sizing](docs/operations.md#sizing) |
 | `synchronized_standby_slots` | physical slot of the replica you'd promote | only with read-replica promotion, see below |
 
 Roles:
@@ -163,12 +163,17 @@ publisher credentials (`rds_replication`) can decode every row change in the dat
 High availability:
 
 - **Multi-AZ DB instance** (classic standby): AWS documentation doesn't say whether logical slots
-  survive a Multi-AZ failover. **Verify this with a reboot-with-failover test before relying on it.**
-  [`infra/aws-validation`](infra/aws-validation/README.md) is a harness for that and for the two options below.
+  survive a Multi-AZ failover. In our test on RDS for PostgreSQL 18.3 the slot survived 5 forced
+  failovers with no lost events; publishing resumed ~30 s after each failover started.
 - **Multi-AZ DB cluster**: RDS copies logical slots from the writer to the readers (14.8+/15.3+).
+  Tested on 18.3: the slot survived 3 failovers with no lost events.
 - **Read-replica promotion (PG17)**: on the replica set `sync_replication_slots = 1`,
   `hot_standby_feedback = 1` and `rds.logical_slot_sync_dbname = <db>`. On the primary set
   `synchronized_standby_slots`. The slot must be created with `failover = true` (always, here).
+  Tested on 18.3: the synced slot replayed the backlog after promotion with no lost events.
+
+[`infra/aws-validation`](infra/aws-validation/README.md) is the harness behind these results, with the
+numbers. Re-run it on your engine version before relying on them.
 
 AWS's logical-replication page lists `test_decoding` and `wal2json` as plugins. `pgoutput` is the
 built-in plugin behind native publications, which RDS supports. `ensure()`/`verify()` fail fast if it

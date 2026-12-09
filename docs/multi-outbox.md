@@ -150,7 +150,9 @@ publishers.forEach { it.start() }
   Bytes for other outboxes still cross the network, even though the publisher skips them cheaply.
 - **WAL retention:** each slot holds its own WAL. The `OldestReplicationSlotLag` alarm reports the worst
   slot, so it covers all of them (see [operations.md](operations.md)).
-- **Connections:** about 2 WAL senders per slot (active publisher plus standby retries). Raise
-  `max_replication_slots` and `max_wal_senders`; the Terraform example sets 10 and 15.
+- **Connections:** one slot and, in steady state, one WAL sender per outbox; standby retries and
+  takeovers briefly add more. RDS's defaults (20 slots, 35 senders) fit about 10 outboxes with 2 publisher
+  instances each, worst case included. For more, raise `max_wal_senders` (cheap, one reboot); see
+  [operations.md](operations.md#slots-and-wal-senders).
 
 A handful of outboxes is fine. For dozens on a busy database, prefer fewer outboxes with more topics.

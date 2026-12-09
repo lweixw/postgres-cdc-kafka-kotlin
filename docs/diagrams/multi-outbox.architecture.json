@@ -272,7 +272,7 @@
       "items": [
         "Every slot receives every logical message; Postgres decodes the WAL once per slot",
         "Each slot holds its own WAL; the slot-lag alarm covers the worst one",
-        "About 2 WAL senders per slot: raise max_replication_slots / max_wal_senders"
+        "One WAL sender per outbox, more during retries: past ~10 outboxes raise max_wal_senders"
       ]
     }
   ]

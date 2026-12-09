@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >
-  Example RDS for PostgreSQL 17 configured for the outbox (logical replication).
+  Example RDS for PostgreSQL 18 configured for the outbox (logical replication).
   CloudFormation has no resource type for in-database objects (roles, publications, slots);
   run infra/sql/bootstrap.sql after the stack is created (CI step, bastion, or a custom resource).
 
@@ -15,13 +15,18 @@ Parameters:
   AlarmTopicArn:
     Type: String
     Description: SNS topic notified on alarm and recovery
-  # RDS metrics are in Bytes. Defaults assume max_slot_wal_keep_size = 51200 MB (below).
+  # Sizing (docs/operations.md "Sizing"). CloudFormation can't compute, so the defaults below are worked
+  # out for R = 2 MiB/s peak WAL (Maximum of TransactionLogsGeneration; measure yours), T = 4 h publisher
+  # outage to survive, 60 GiB of data. Recompute all four together when an input changes.
+  SlotWalCapMiB:
+    Type: Number
+    Default: 28800 # max_slot_wal_keep_size = R × T = 2 × 14400
   SlotLagWarningBytes:
     Type: Number
-    Default: 10737418240 # 10 GiB, ~20% of max_slot_wal_keep_size
+    Default: 1887436800 # 15 min of WAL at R: 2 × 900 = 1800 MiB
   SlotLagCriticalBytes:
     Type: Number
-    Default: 32212254720 # 30 GiB, ~60% of max_slot_wal_keep_size
+    Default: 22649241600 # 60 min left before invalidation at R: 28800 − 2 × 3600 = 21600 MiB
   FreeStorageCriticalBytes:
     Type: Number
     Default: 21474836480 # 20 GiB
@@ -30,25 +35,26 @@ Resources:
   OutboxParameterGroup:
     Type: AWS::RDS::DBParameterGroup
     Properties:
-      Description: !Sub "${Name} postgres17 with logical replication for outbox"
-      Family: postgres17
+      Description: !Sub "${Name} postgres18 with logical replication for outbox"
+      Family: postgres18
       Parameters:
         # Static: applied at instance creation; an existing instance needs a reboot.
         rds.logical_replication: "1"
-        max_replication_slots: "10"
-        max_wal_senders: "15"
-        # Caps WAL a stuck slot can retain (MB). When exceeded the slot is invalidated and
-        # events are lost, so alert on slot lag well before this.
-        max_slot_wal_keep_size: "51200"
-        # Only for read-replica promotion with PG17 failover slots:
+        # max_replication_slots and max_wal_senders keep RDS's defaults (20 and 35). With worst-case headroom
+        # they fit about 10 outboxes with 2 publisher instances each; for more, raise max_wal_senders (one
+        # reboot, read replicas first). See docs/operations.md "Slots and WAL senders".
+        # Dynamic. Caps the WAL a stuck slot can pin (MB). RDS's default is no cap: a stuck slot fills the
+        # disk. Past it the slot is invalidated and events are lost; the slot-lag alarms fire before that.
+        max_slot_wal_keep_size: !Ref SlotWalCapMiB
+        # Only for read-replica promotion with PG17+ failover slots:
         # synchronized_standby_slots: "<physical slot name of the replica>"
 
-  # Optional replica parameter group (PG17 failover slot sync):
+  # Optional replica parameter group (PG17+ failover slot sync):
   # ReplicaParameterGroup:
   #   Type: AWS::RDS::DBParameterGroup
   #   Properties:
   #     Description: outbox replica
-  #     Family: postgres17
+  #     Family: postgres18
   #     Parameters:
   #       rds.logical_replication: "1"
   #       sync_replication_slots: "1"
@@ -62,9 +68,12 @@ Resources:
     Properties:
       DBInstanceIdentifier: !Ref Name
       Engine: postgres
-      EngineVersion: "17.11" # pin a current 17.x; bump when RDS auto-upgrades the minor version
+      EngineVersion: "18.3" # the minor version tested in infra/aws-validation; bump when RDS auto-upgrades it
       DBInstanceClass: db.m7g.large
-      AllocatedStorage: "100"
+      # 60 data + 2 normal WAL + 28.1 cap + 2 overshoot + 20 free-storage alarm margin, rounded up.
+      # Storage can only grow: RDS rejects a smaller value on update.
+      AllocatedStorage: "113"
+      MaxAllocatedStorage: 226 # storage autoscaling as a backstop
       StorageType: gp3
       DBName: !Ref Name
       MasterUsername: postgres

@@ -696,7 +696,7 @@
         <ul>
           <li>&bull; Every slot receives every logical message; Postgres decodes the WAL once per slot</li>
           <li>&bull; Each slot holds its own WAL; the slot-lag alarm covers the worst one</li>
-          <li>&bull; About 2 WAL senders per slot: raise max_replication_slots / max_wal_senders</li>
+          <li>&bull; One WAL sender per outbox, more during retries: past ~10 outboxes raise max_wal_senders</li>
         </ul>
       </div>
     </div>

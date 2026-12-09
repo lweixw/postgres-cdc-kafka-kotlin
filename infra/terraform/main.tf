@@ -1,4 +1,4 @@
-# Example: RDS for PostgreSQL 17 configured for the outbox (logical replication).
+# Example: RDS for PostgreSQL 18 configured for the outbox (logical replication).
 #
 # Two stages, because the postgresql provider needs the instance to exist and be reachable
 # from wherever Terraform runs (VPN / bastion / CI runner inside the VPC):
@@ -40,13 +40,36 @@ variable "outbox_publisher_password_version" {
   default     = "1"
 }
 
+# WAL and storage sizing, see docs/operations.md "Sizing". Measure the WAL rate, don't guess it.
+variable "peak_wal_mib_per_second" {
+  description = "Peak WAL rate: Maximum of TransactionLogsGeneration over a busy week, in MiB/s (at least ~0.21: RDS's idle floor)"
+  type        = number
+  default     = 2
+}
+variable "publisher_outage_hours" {
+  description = "Longest time every publisher may be down before the slot is invalidated and events are lost"
+  type        = number
+  default     = 4
+}
+variable "data_size_gib" {
+  description = "Tables and indexes at peak, plus growth until the next storage change"
+  type        = number
+  default     = 60
+}
+
 locals {
   publication = "${var.name}_outbox" # must match OutboxConfig.publication
+
+  # max_slot_wal_keep_size: the WAL a stuck slot may pin before Postgres invalidates it.
+  slot_wal_cap_mib = ceil(var.peak_wal_mib_per_second * var.publisher_outage_hours * 3600)
+  # Data, normal WAL (max of max_wal_size and wal_keep_size: 2 GiB on RDS), the cap, the overshoot past it
+  # (enforced at checkpoints, up to max_wal_size = 2 GiB later), and the free-storage alarm's margin.
+  allocated_storage_gib = ceil(var.data_size_gib + 2 + local.slot_wal_cap_mib / 1024 + 2 + var.free_storage_critical_bytes / 1073741824)
 }
 
 resource "aws_db_parameter_group" "outbox" {
-  name   = "${var.name}-pg17-outbox"
-  family = "postgres17"
+  name   = "${var.name}-pg18-outbox"
+  family = "postgres18"
 
   # Static: takes effect at instance creation, or after a reboot for an existing instance.
   parameter {
@@ -54,25 +77,19 @@ resource "aws_db_parameter_group" "outbox" {
     value        = "1"
     apply_method = "pending-reboot"
   }
-  parameter {
-    name         = "max_replication_slots"
-    value        = "10"
-    apply_method = "pending-reboot"
-  }
-  parameter {
-    name         = "max_wal_senders"
-    value        = "15"
-    apply_method = "pending-reboot"
-  }
-  # Dynamic. Caps WAL a stuck/abandoned slot can retain (MB). When exceeded the slot is
-  # invalidated and events are lost, so alert on slot lag well before this.
+  # max_replication_slots and max_wal_senders keep RDS's defaults (20 and 35). With worst-case headroom
+  # they fit about 10 outboxes with 2 publisher instances each; for more, raise max_wal_senders (one
+  # reboot, read replicas first). See docs/operations.md "Slots and WAL senders".
+
+  # Dynamic. Caps the WAL a stuck slot can pin (MB). RDS's default is no cap: a stuck slot fills the disk.
+  # Past it the slot is invalidated and events are lost; the slot-lag alarms fire before that.
   parameter {
     name         = "max_slot_wal_keep_size"
-    value        = "51200"
+    value        = local.slot_wal_cap_mib
     apply_method = "immediate"
   }
 
-  # Only for read-replica promotion with PG17 failover slots: set to the physical slot of the
+  # Only for read-replica promotion with PG17+ failover slots: set to the physical slot of the
   # replica you would promote (find it on the primary:
   # SELECT slot_name FROM pg_replication_slots WHERE slot_type = 'physical').
   # parameter {
@@ -84,9 +101,10 @@ resource "aws_db_parameter_group" "outbox" {
 resource "aws_db_instance" "main" {
   identifier                  = var.name
   engine                      = "postgres"
-  engine_version              = "17"
+  engine_version              = "18"
   instance_class              = "db.m7g.large"
-  allocated_storage           = 100
+  allocated_storage           = local.allocated_storage_gib
+  max_allocated_storage       = local.allocated_storage_gib * 2 # autoscaling backstop; Terraform ignores the growth it causes
   storage_type                = "gp3"
   db_name                     = var.name
   username                    = "postgres"
@@ -102,10 +120,10 @@ resource "aws_db_instance" "main" {
   final_snapshot_identifier   = "${var.name}-final"
 }
 
-# Optional: read replica whose copy of the failover slot is kept in sync (PG17).
+# Optional: read replica whose copy of the failover slot is kept in sync (PG17+).
 # resource "aws_db_parameter_group" "replica" {
-#   name   = "${var.name}-pg17-outbox-replica"
-#   family = "postgres17"
+#   name   = "${var.name}-pg18-outbox-replica"
+#   family = "postgres18"
 #   parameter {
 #     name         = "rds.logical_replication"
 #     value        = "1"

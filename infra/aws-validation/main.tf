@@ -195,8 +195,9 @@ resource "aws_secretsmanager_secret_version" "master" {
   secret_string_wo_version = 1 # written once; later applies keep the stored password
 }
 ephemeral "aws_secretsmanager_secret_version" "master" {
-  count     = var.instance ? 1 : 0
-  secret_id = aws_secretsmanager_secret_version.master[0].secret_id
+  count      = var.instance ? 1 : 0
+  secret_id  = aws_secretsmanager_secret.master[0].arn
+  depends_on = [aws_secretsmanager_secret_version.master] # the version's secret_id is sometimes null here on a first apply
 }
 
 resource "aws_db_instance" "main" {
@@ -251,6 +252,7 @@ resource "aws_db_instance" "replica" {
   instance_class         = var.db_instance_class
   parameter_group_name   = aws_db_parameter_group.replica.name
   vpc_security_group_ids = [aws_security_group.db.id]
+  storage_encrypted      = true # inherited from the source; unset, every later apply replaces the replica
   apply_immediately      = true
   skip_final_snapshot    = true
 }

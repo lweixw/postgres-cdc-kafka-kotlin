@@ -50,7 +50,12 @@ master_password() {
   esac
 }
 
-conninfo() { echo "host=$1 dbname=validation user=$2 sslmode=$sslmode sslrootcert=/certs/global-bundle.pem connect_timeout=5"; }
+# Keepalives and tcp_user_timeout: after a failover the old primary's address goes silent, and without them
+# psql waits on the dead connection for many minutes.
+conninfo() {
+  echo "host=$1 dbname=validation user=$2 sslmode=$sslmode sslrootcert=/certs/global-bundle.pem connect_timeout=5" \
+    "keepalives_idle=5 keepalives_interval=2 keepalives_count=3 tcp_user_timeout=10000"
+}
 
 # psql <target> <user> <password> [psql args...]. Passwords go through the environment, never argv.
 run_psql() {

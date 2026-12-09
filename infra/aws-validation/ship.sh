@@ -14,7 +14,7 @@ mkdir -p "$stage/pkg/worker/build/install"
 cp "$root/publisher-worker/Dockerfile" "$stage/pkg/worker/"
 cp -R "$root/publisher-worker/build/install/publisher-worker" "$stage/pkg/worker/build/install/"
 cp "$here"/harness/* "$stage/pkg/"
-tar czf "$stage/harness.tgz" -C "$stage/pkg" .
+tar --no-xattrs -czf "$stage/harness.tgz" -C "$stage/pkg" .
 aws s3 cp --quiet "$stage/harness.tgz" "s3://$bucket/harness.tgz"
 
 "$here/remote.sh" harness-update

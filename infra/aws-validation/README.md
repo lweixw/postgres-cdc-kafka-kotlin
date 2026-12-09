@@ -143,8 +143,7 @@ before the alarm test and test 3, which need a live slot:
 ./remote.sh harness workers stop
 ./remote.sh harness writer start         # the slot now holds WAL
 aws cloudwatch describe-alarms --alarm-names outbox-validation-slot-lag --query 'MetricAlarms[0].StateValue'
-                                         # ALARM within ~5 to 10 minutes. AWS doesn't say whether this
-                                         # metric counts logical slots: this step finds out
+                                         # ALARM within a few minutes: the metric counts logical slots
 ./remote.sh harness workers start        # back to OK
 ./remote.sh harness writer stop
 ./remote.sh harness check
@@ -210,10 +209,14 @@ Repeat 3 times, a few minutes apart:
 ```
 aws rds failover-db-cluster --db-cluster-identifier outbox-validation-cluster --query DBCluster.Status
 aws rds describe-events --source-type db-cluster --source-identifier outbox-validation-cluster --duration 30 \
-  --query 'Events[].[Date,Message]' --output text
+  --query 'Events[].[Date,Message]' --output text   # until a new "Completed RDS initiated failover"
 ./remote.sh harness slots cluster
 ./remote.sh harness logs
 ```
+
+Wait for the event, not the cluster status. A failover requested during a backup waits for it, and one
+requested right after another waits until the old writer has recovered as a reader (over 10 minutes in our
+run), while the status can already read `available`.
 
 Then:
 
@@ -244,6 +247,19 @@ rm -rf .terraform .terraform.lock.hcl terraform.tfstate terraform.tfstate.backup
 ```
 
 ## Results
+
+ap-southeast-2, RDS for PostgreSQL 18.3, December 2026:
+
+| Test | Slot survived | `check` | Takeover |
+|---|---|---|---|
+| 1: Multi-AZ DB instance, 5 forced failovers | yes, every time | PASS: committed=34080 missing=0 phantom=0 duplicates=1200 max_delay=32.5s | ~30 s from "failover started" to a worker ACTIVE |
+| Alarm | n/a | PASS: committed=48317 missing=0 (max_delay=3m18s, workers stopped on purpose) | ALARM ~3 min after the workers stopped, OK ~1.5 min after they restarted |
+| 3: read replica promotion, PG slot sync | yes: `synced = t`, `temporary = f`, `failover = t` before and after promotion | PASS: committed=65236 missing=0 phantom=0 duplicates=1241 (max_delay=6m15s, workers killed and promotion on purpose) | workers resumed from the synced slot as soon as the replica was available |
+| 2: Multi-AZ DB cluster, 3 failovers | yes, every time (copied to the readers with `failover = t`) | PASS: committed=64145 missing=0 phantom=0 duplicates=841 max_delay=41s | 1 to 20 s after "Completed RDS initiated failover" |
+
+`OldestReplicationSlotLag` counts the logical slot. The cluster logs "max_replication_slots ... adjusted
+from 20 to 35" (and `max_wal_senders` 35 to 50) on every instance start: RDS raising its own minimums,
+harmless.
 
 Record per test: the engine version (`aws rds describe-db-instances --db-instance-identifier
 outbox-validation --query 'DBInstances[0].EngineVersion'`), slot survived (yes/no), the `check` line and

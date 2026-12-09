@@ -58,7 +58,7 @@ releases the slots (all outboxes in parallel), so the standby takes over within 
 |---|---|---|
 | Graceful shutdown (`close()`, SIGTERM) | immediately | ≤ `retryDelay` (5s) |
 | Process crash (OS closes the socket) | immediately (FIN/RST) | ≤ `retryDelay` |
-| Host death / network partition | after `wal_sender_timeout` (PG default 60s; check your parameter group) | ≤ `wal_sender_timeout` + `retryDelay` |
+| Host death / network partition | after `wal_sender_timeout` (PG default 60s, RDS default 30s) | ≤ `wal_sender_timeout` + `retryDelay` |
 
 The partition case is covered by a test (`BlackholeProxy`). With `wal_sender_timeout=10s` takeover was
 measured at 9.9s.
@@ -83,7 +83,7 @@ de-duplicate on the `outbox-id` header.
   Each extra slot costs extra:
   - Postgres decodes the WAL separately for every slot.
   - `pgoutput` sends every logical message to every slot. Prefix filtering happens on the client.
-- `max_wal_senders` must cover the active publisher, standby retry connections and replicas.
+- Slots and WAL senders: see [Slots and WAL senders](#slots-and-wal-senders).
 
 ## When every publisher is down: WAL growth
 
@@ -97,23 +97,106 @@ The slot pins all WAL from its last confirmed position. With no publisher stream
 
 ### Sizing
 
+Two inputs. Measure the first and decide the second:
+
+- **R, the peak WAL rate in MiB/s:** the Maximum of RDS's `TransactionLogsGeneration` metric over a busy
+  week, divided by 1,048,576 (the metric is in bytes/s). Count all WAL, not only outbox events: a stuck slot pins all of it. RDS also switches to a new WAL
+  file at least every 5 minutes (`archive_timeout = 300`), and its WAL files are reported to be 64 MiB, so
+  even an idle database can add ~0.21 MiB/s (~18 GiB a day). Use at least that.
+- **T, the publisher outage to survive:** the longest time every publisher may be down before you accept
+  losing events. Alarm delay, plus time to respond, plus time to restore a publisher.
+
 ```
-max_slot_wal_keep_size  ≈  peak WAL rate (bytes/s)  ×  longest publisher outage to survive (s)
-free storage            >  max_slot_wal_keep_size + normal headroom
+max_slot_wal_keep_size (MiB) = R × T
+allocated storage            ≥ data and indexes at peak, plus growth until the next resize
+                             + 2 GiB   normal WAL: max(max_wal_size, wal_keep_size), both 2048 MB on RDS
+                             + R × T   WAL a stuck slot pins
+                             + 2 GiB   overshoot: the cap is enforced at checkpoints, up to max_wal_size later
+                             + the free-storage alarm threshold
 ```
 
-For example, 5 MB/s × 3 h ≈ 54 GB. The infra examples use 51200 MB. Enable RDS storage autoscaling as a
-backstop.
+The infra examples use R = 2 MiB/s, T = 4 h and 60 GiB of data: the cap is 2 × 14,400 = 28,800 MiB and
+storage is 60 + 2 + 28.1 + 2 + 20 = 112.1, rounded up to 113 GiB. Terraform computes both from
+`peak_wal_mib_per_second`, `publisher_outage_hours` and `data_size_gib`; the CloudFormation defaults are worked out by hand.
+
+- **Set the cap.** RDS's default `max_slot_wal_keep_size` is -1 (no cap): a stuck slot would fill the disk
+  and stop all writes. It is dynamic, so raising it needs no reboot.
+- **Slots don't multiply the WAL.** They share one WAL; the disk holds what the oldest slot pins.
+- **Storage can only grow.** RDS rejects a smaller allocated storage, so don't lower the inputs after
+  creation.
+- **Enable storage autoscaling as a backstop** (the examples allow up to twice the computed size). RDS
+  grows storage after free space stays at or below 10% for 5 minutes, at most every 6 hours, and it
+  doesn't stop the cap invalidating the slot.
+
+### Slots and WAL senders
+
+In steady state each outbox uses one slot and one WAL sender (its active publisher), and each read replica
+one of each. The rule below plans for the worst case on top of that: every standby retrying at the same
+moment, and a dead instance's senders still lingering.
+
+```
+max_replication_slots ≥ outboxes + read replicas + other logical consumers (DMS, Debezium, ...) + 2 spare
+max_wal_senders       ≥ publisher instances at peak (all outboxes) + outboxes + read replicas + 2 spare
+```
+
+- **Slots don't depend on the number of publisher instances.** An outbox has one slot however many
+  instances read it: one streams, the rest are refused (`55006`) and wait as standbys.
+- **WAL senders do.** The active instance holds one. A standby holds one briefly every `retryDelay`, while
+  its attempt is refused, so counting every instance covers the worst case: all standbys retrying at once,
+  as after a failover. Count instances at their peak: rolling-deploy surge, autoscaling maximum.
+- **`+ outboxes`: senders of a dead instance linger.** When an active instance dies uncleanly, its sender
+  keeps the slot until `wal_sender_timeout` while its replacement is already retrying. A worker active for
+  several outboxes leaves one lingering sender per outbox.
+- **Running out of senders delays what matters.** Past `max_wal_senders`, new replication connections are
+  refused (`number of requested standby connections exceeds "max_wal_senders"`). Standbys don't mind, but a
+  standby taking over can't connect until a sender frees up, and a read replica can't reconnect (with
+  `synchronized_standby_slots` that holds the publisher back too).
+- A Multi-AZ DB instance's standby uses no slot. A Multi-AZ DB cluster raises both settings to at least 35
+  and 50 itself (the "adjusted" events it logs at startup).
+- **RDS's defaults**, 20 slots and 35 senders (PostgreSQL 17 and 18), fit the rule for about 10 outboxes
+  with 2 publisher instances each and a read replica (20 + 10 + 1 + 2 = 33 senders), or 8 with 3 each.
+  That is where the defaults stop, not where outboxes do: for more, raise `max_wal_senders`, and
+  `max_replication_slots` past about 17 outboxes. Both are cheap (a little shared memory each; senders
+  don't count against `max_connections`; each active outbox adds one ordinary lease connection that does)
+  but static, so they need one reboot. The examples keep the
+  defaults.
+- **Decoding cost is usually the real limit on outboxes.** Postgres decodes the WAL once per slot, and
+  every slot receives every logical message (see [multi-outbox.md](multi-outbox.md)).
+- **Plain PostgreSQL's defaults** are 10 and 10: the rule fits about 2 outboxes × 2 instances with a
+  replica, so raise them.
+- **Raise them on read replicas first.** A physical standby's `max_wal_senders` must be at least the
+  primary's, or replay stops with "insufficient parameter settings", and with `sync_replication_slots` its
+  `max_replication_slots` must leave room for the synced outbox slots.
+
+How many publisher instances per outbox:
+
+- **Dedicated worker: 2, or 3 across three Availability Zones.** Only one instance publishes, so more don't add
+  throughput, only faster takeover. With 2 instances in 2 zones, losing a zone (or restarting one instance
+  in a rolling deploy) leaves one instance and no standby: the next failure stops publishing until
+  something restarts. With 3, one per zone, losing any zone still leaves an active and a standby.
+- **Embedded: every service pod is a publisher**, so the count follows the pod count and its
+  autoscaling. A 30-pod service on one outbox uses up RDS's default senders on its own
+  (30 + 1 + 1 + 2 = 34). Keep the total below `max_wal_senders` with the formula above, or move publishing
+  to a small worker deployment (also better for credentials, see Security).
+- **Each standby retry is a full connection:** TCP, TLS and authentication every `retryDelay`, plus a refused
+  attempt that may show in the database logs. 30 standbys mean about 6 a second. A longer `retryDelay`
+  lowers that, and slows takeover by as much.
 
 ### Alarms (`infra/terraform/alarms.tf`, `infra/cloudformation/rds-outbox.yaml`)
 
-All RDS metrics are in **Bytes**.
+All RDS metrics are in **Bytes**. The slot-lag thresholds are times at the peak WAL rate R: how long the
+slot has been stuck, and how long is left before the cap.
 
-| Alarm | Metric | Default threshold | Meaning |
-|---|---|---|---|
-| slot-lag-warning | `OldestReplicationSlotLag` max, 2×5 min | 10 GiB (~20% of cap) | publisher down or too slow |
-| slot-lag-critical | `OldestReplicationSlotLag` max, 3×1 min | 30 GiB (~60% of cap) | page: invalidation approaching |
-| free-storage-critical | `FreeStorageSpace` min, 5 min | < 20 GiB | disk running out |
+| Alarm | Metric | Threshold | Default (R = 2 MiB/s, cap 28,800 MiB) | Meaning |
+|---|---|---|---|---|
+| slot-lag-warning | `OldestReplicationSlotLag` max, 2×5 min | R × 15 min | 1,800 MiB | publisher down or too slow |
+| slot-lag-critical | `OldestReplicationSlotLag` max, 3×1 min | cap − R × 60 min | 21,600 MiB | page: invalidation in under an hour |
+| free-storage-critical | `FreeStorageSpace` min, 5 min | the margin in the storage formula | < 20 GiB | disk running out |
+
+At a lower WAL rate both slot-lag alarms fire later in time, but the critical one still fires with at
+least an hour left. On a quiet database the warning can take a few hours to fire (1,800 MiB at the
+~0.21 MiB/s idle floor is about 2.3 h). Our run on RDS confirmed `OldestReplicationSlotLag` counts the
+logical slot (`infra/aws-validation`).
 
 `OldestReplicationSlotLag` is the most-lagging slot on the instance, including physical read-replica slots,
 so a lagging replica also fires it. Either way WAL is piling up.
@@ -143,7 +226,7 @@ left before invalidation.
   On RDS, revoking EXECUTE from PUBLIC is likely not possible (the function is owned by `rdsadmin`).
 - **Publisher credentials are highly sensitive.** `rds_replication` lets the role create its own slot and
   decode every row change in the database, and drop or advance the outbox slot (losing events). Keep them
-  in Secrets Manager. Prefer worker mode so service pods never hold them. See "Publisher credentials" below.
+  in Secrets Manager. Prefer a dedicated worker so service pods never hold them. See "Publisher credentials" below.
 - **TLS.** Use `sslmode=verify-full` with the RDS CA bundle; `require` does not authenticate the server.
   For Kafka use `SASL_SSL`.
 - **Envelopes are untrusted input.** The publisher skips messages above `maxEventBytes` before copying
@@ -269,7 +352,9 @@ Diagram: [`docs/diagrams/failover-sequence.html`](diagrams/failover-sequence.htm
 
 The outbox survives a primary failover when the standby is a **physical** replica and holds a synced
 copy of the slot (PG17 failover slots). This covers an RDS read replica, a Multi-AZ DB cluster reader, or
-a self-managed streaming standby.
+a self-managed streaming standby. A Multi-AZ DB instance is different: its standby is a storage-level copy,
+not a physical replica. AWS doesn't document whether logical slots survive its failover; in our test on
+RDS for PostgreSQL 18.3 the slot survived 5 forced failovers with no lost events (`infra/aws-validation`).
 
 | Where | Setting | Why |
 |---|---|---|
@@ -291,8 +376,7 @@ How it plays out:
   SELECT slot_name, synced AND NOT temporary AND invalidation_reason IS NULL AS failover_ready
   FROM pg_replication_slots;
   ```
-- **No synced slot** (sync not configured, PG16, or a classic Multi-AZ instance whose slot behaviour AWS
-  does not document): the promoted primary has no slot. Publishers keep retrying without streaming, and
+- **No synced slot** (sync not configured, or PG16): the promoted primary has no slot. Publishers keep retrying without streaming, and
   the worker refuses to recreate it without `OUTBOX_CREATE_SLOT=true`; follow "Slot missing".
 - **Logical replication to another database** (`CREATE SUBSCRIPTION`, DMS) does not carry outbox
   messages or slots. Failing over to such a database loses the outbox history.
